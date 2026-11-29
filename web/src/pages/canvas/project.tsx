@@ -2622,7 +2622,7 @@ function InfiniteCanvasPage() {
                         content: "",
                         status: "idle",
                         generationMode: "video",
-                        videoMode: "frames",
+                        videoMode: "first",
                         model: node.metadata.model,
                         size: node.metadata.size,
                         vquality: node.metadata.vquality,

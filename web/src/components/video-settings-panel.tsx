@@ -6,7 +6,7 @@ import i18n from "@/i18n";
 import { AspectRatioPicker } from "@/components/canvas/canvas-aspect-ratio-picker";
 import { ImageSettingsTheme } from "@/components/image-settings-panel";
 import { type CanvasTheme } from "@/lib/canvas-theme";
-import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, inferVideoRatio, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoDurationRangeForModel, videoRatioOptions, videoResolutionStopsForModel } from "@/lib/media-size";
+import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, inferVideoRatio, normalizeVideoModeSetting, parseVideoResolution, readVideoDimensions, VIDEO_SECONDS_MAX, VIDEO_SECONDS_MIN, videoDurationRangeForModel, videoRatioOptions, videoResolutionStopsForModel } from "@/lib/media-size";
 import { decodeChannelModel, modelOptionName, type AiConfig } from "@/stores/use-config-store";
 
 const resolutionOptions = [
@@ -15,9 +15,12 @@ const resolutionOptions = [
     { value: "1080", label: "1080p" },
 ];
 const videoModeOptions = [
+    { value: "text", labelKey: "text" },
+    { value: "first", labelKey: "first" },
+    { value: "last", labelKey: "last" },
     { value: "frames", labelKey: "frames" },
     { value: "reference", labelKey: "reference" },
-];
+] as const;
 
 export const videoResolutionOptions = resolutionOptions.map((item) => ({ value: item.value, label: item.label }));
 export const videoSizeOptions = videoRatioOptions.map((item) => ({ value: item.value, get label() { return item.value === "auto" ? i18n.t("settingsPanels.common.auto") : item.value; } }));
@@ -105,9 +108,9 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
                     )}
                 </SettingGroup>
                 <SettingGroup title={t("settingsPanels.video.mode")} color={theme.node.muted}>
-                    <div className="grid grid-cols-2 gap-2.5">
+                    <div className="grid grid-cols-3 gap-2">
                         {videoModeOptions.map((item) => (
-                            <OptionPill key={item.value} selected={videoMode === item.value} theme={theme} onClick={() => onConfigChange("videoMode", item.value)}>
+                            <OptionPill key={item.value} selected={videoMode === item.value} theme={theme} onClick={() => onConfigChange("videoMode", videoMode === item.value ? "auto" : item.value)}>
                                 {t(`settingsPanels.video.modes.${item.labelKey}`)}
                             </OptionPill>
                         ))}
@@ -137,7 +140,7 @@ export function videoModeLabel(value: string) {
 }
 
 export function normalizeVideoModeValue(value: string | undefined) {
-    return value === "reference" ? "reference" : "frames";
+    return normalizeVideoModeSetting(value);
 }
 
 export function normalizeVideoSizeValue(value: string, resolution = "720") {

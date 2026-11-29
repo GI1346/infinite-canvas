@@ -3,7 +3,7 @@ import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
 import { dataUrlToFile, readFileAsDataUrl } from "@/lib/image-utils";
-import { clampVideoSeconds, computeVideoSize, inferVideoRatio } from "@/lib/media-size";
+import { clampVideoSeconds, computeVideoSize, inferVideoRatio, resolveEffectiveVideoMode } from "@/lib/media-size";
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildApiUrl, modelOptionName, resolveModelRequestConfig, withLocalProxy, type AiConfig, type ApiCallFormat } from "@/stores/use-config-store";
@@ -78,12 +78,24 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
     const selectedModel = (config.model || config.videoModel).trim();
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     assertVideoConfig(requestConfig, requestConfig.model);
-    if (requestConfig.apiFormat === "gemini") return createGeminiVideoTask(requestConfig, selectedModel, prompt, references, options);
-    if (requestConfig.apiFormat === "sand") return createSandVideoTask(requestConfig, selectedModel, prompt, references, options);
-    if (requestConfig.apiFormat === "autodl") return createAutoDLVideoTask(requestConfig, selectedModel, prompt, references, options);
-    if (requestConfig.apiFormat === "routerapi") return createRouterApiVideoTask(requestConfig, selectedModel, prompt, references, options);
-    if (requestConfig.apiFormat === "s65535") return createS65535VideoTask(requestConfig, selectedModel, prompt, references, options);
-    return createOpenAIVideoTask(requestConfig, selectedModel, prompt, references, options);
+    const effectiveMode = resolveEffectiveVideoMode(requestConfig.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
+    const effectiveConfig: AiConfig = { ...requestConfig, videoMode: effectiveMode };
+    const effectiveReferences =
+        effectiveMode === "text"
+            ? []
+            : effectiveMode === "first" || effectiveMode === "last"
+              ? references.slice(0, 1)
+              : effectiveMode === "frames"
+                ? references.slice(0, 2)
+                : references;
+    const effectiveOptions: VideoMediaOptions | undefined =
+        effectiveMode === "reference" ? options : { ...options, videos: [], audios: [] };
+    if (effectiveConfig.apiFormat === "gemini") return createGeminiVideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
+    if (effectiveConfig.apiFormat === "sand") return createSandVideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
+    if (effectiveConfig.apiFormat === "autodl") return createAutoDLVideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
+    if (effectiveConfig.apiFormat === "routerapi") return createRouterApiVideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
+    if (effectiveConfig.apiFormat === "s65535") return createS65535VideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
+    return createOpenAIVideoTask(effectiveConfig, selectedModel, prompt, effectiveReferences, effectiveOptions);
 }
 
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
@@ -113,7 +125,7 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     const images = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
-    const mode = resolveVideoMode(config.videoMode, images.length);
+    const mode = resolveEffectiveVideoMode(config.videoMode, images.length, videos.length + audios.length);
     const ratio = inferVideoRatio(config.size || "16:9");
     const body = new FormData();
     body.append("model", modelOptionName(model));
@@ -126,8 +138,18 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
     body.append("resolution_name", normalizeVideoResolution(config.vquality));
     body.append("generate_audio", String(boolConfig(config.videoGenerateAudio, true)));
     body.append("watermark", String(boolConfig(config.videoWatermark, false)));
-    body.append("mode", mode);
-    if (mode === "frames") {
+    body.append("mode", mode === "text" ? "text" : mode === "reference" ? "reference" : "frames");
+    if (mode === "first") {
+        if (images[0]) {
+            body.append("first_frame", images[0], "first.png");
+            body.append("images", images[0], "first.png");
+        }
+    } else if (mode === "last") {
+        if (images[0]) {
+            body.append("last_frame", images[0], "last.png");
+            body.append("images", images[0], "last.png");
+        }
+    } else if (mode === "frames") {
         if (images[0]) {
             body.append("first_frame", images[0], "first.png");
             body.append("images", images[0], "first.png");
@@ -136,7 +158,7 @@ async function createOpenAIVideoTask(config: AiConfig, model: string, prompt: st
             body.append("last_frame", images[1], "last.png");
             body.append("images", images[1], "last.png");
         }
-    } else {
+    } else if (mode === "reference") {
         images.forEach((file, idx) => {
             body.append("image[]", file, `ref_${idx + 1}.png`);
             body.append("images", file, `ref_${idx + 1}.png`);
@@ -185,12 +207,16 @@ async function createGeminiVideoTask(config: AiConfig, model: string, prompt: st
     const images = await Promise.all(references.map((image) => imageToDataUrl(image)));
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
-    const mode = resolveVideoMode(config.videoMode, images.length);
+    const mode = resolveEffectiveVideoMode(config.videoMode, images.length, videos.length + audios.length);
     const instance: Record<string, unknown> = { prompt };
-    if (mode === "frames") {
+    if (mode === "first") {
+        if (images[0]) instance.image = parseDataUrlInline(images[0]);
+    } else if (mode === "last") {
+        if (images[0]) instance.lastFrame = parseDataUrlInline(images[0]);
+    } else if (mode === "frames") {
         if (images[0]) instance.image = parseDataUrlInline(images[0]);
         if (images[1]) instance.lastFrame = parseDataUrlInline(images[1]);
-    } else {
+    } else if (mode === "reference" && images.length) {
         instance.referenceImages = images.map((dataUrl) => ({ image: parseDataUrlInline(dataUrl), referenceType: "asset" }));
     }
     if (videos[0]) instance.video = await fileToGeminiInline(videos[0]);
@@ -283,11 +309,6 @@ async function referenceMediaToFile(item: { name: string; type?: string; url?: s
 
 function normalizeVideoSeconds(value: string) {
     return clampVideoSeconds(value);
-}
-
-function resolveVideoMode(mode: string | undefined, imageCount: number) {
-    if (mode === "reference" || imageCount > 2) return "reference";
-    return "frames";
 }
 
 function normalizeVideoSize(value: string, resolution?: string) {

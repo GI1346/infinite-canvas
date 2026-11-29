@@ -5,6 +5,7 @@ import { nanoid } from "nanoid";
 
 import i18n from "@/i18n";
 import { desktopProxyUrl } from "@/lib/desktop-network";
+import { normalizeVideoModeSetting } from "@/lib/media-size";
 
 export type ApiCallFormat = "openai" | "gemini" | "sand" | "autodl" | "routerapi" | "s65535";
 export type ModelCapability = "image" | "video" | "text" | "audio";
@@ -99,8 +100,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "sand",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: "https://platform.sand.ai/app/keys/",
-        models: [{ name: "magi-2", capability: "video" }],
+        models: [],
     },
     {
         id: "fixed-autodl-h3",
@@ -109,38 +111,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "autodl",
         fixed: true,
-        presetVersion: 2,
+        presetVersion: 3,
         apiKeyUrl: "https://autodl.art/large-model/tokens",
-        models: [
-            { name: "minimax_h3_adl_int8", capability: "video" },
-            { name: "minimax_h3_zm_u24", capability: "video" },
-            { name: "minimax_h3_image_audio_to_video_v2_15s", capability: "video" },
-            { name: "minimax_h3_zm_u30", capability: "video" },
-            { name: "minimax_h3_zm_nono", capability: "video" },
-            { name: "minimax_h3_lightx2v_v5_15s", capability: "video" },
-            { name: "minimax_h3_lightx2v_no_pic", capability: "video" },
-            { name: "minimax_h3_803", capability: "video" },
-            { name: "minimax_h3_lightx2v", capability: "video" },
-            { name: "minimax_h3_lightx2v_v5", capability: "video" },
-            { name: "minimax_h3_image_audio_to_video_v2", capability: "video" },
-            { name: "minimax_h3_801", capability: "video" },
-            { name: "minimax_h3_zm_u08", capability: "video" },
-            { name: "wan2.2animate-v4-motion_retargeting", capability: "video" },
-            { name: "minimax_h3_805", capability: "video" },
-            { name: "minimax_h3_802", capability: "video" },
-            { name: "minimax_h3_zm_u22", capability: "video" },
-            { name: "minimax_h3_804", capability: "video" },
-            { name: "minimax_h3_zm_titi", capability: "video" },
-            { name: "minimax_h3_image_audio_to_video", capability: "video" },
-            { name: "minimax_h3_z0902", capability: "video" },
-            { name: "minimax_h3_zm_titim", capability: "video" },
-            { name: "minimax_h3_b99_002", capability: "video" },
-            { name: "minimax_h3_z0901", capability: "video" },
-            { name: "minimax_h3_z0903", capability: "video" },
-            { name: "minimax_h3_b99_003_12s", capability: "video" },
-            { name: "minimax_h3_b99_001", capability: "video" },
-            { name: "indextts2-v1", capability: "audio" },
-        ],
+        models: [],
     },
     {
         id: "fixed-rou-sd25",
@@ -149,11 +122,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "routerapi",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: "https://routerapi.net/console/token",
-        models: [
-            { name: "seedance-2.0", capability: "video", label: "Seedance 2.0" },
-            { name: "seedance-2.5", capability: "video", label: "Seedance 2.5" },
-        ],
+        models: [],
     },
     {
         id: "fixed-yingman-video",
@@ -162,16 +133,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "openai",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: "https://yingman.xlapis.com/settings",
-        models: [
-            { name: "h3-video", capability: "video" },
-            { name: "minimax-h3-rb", capability: "video" },
-            { name: "h3-2k", capability: "video" },
-            { name: "seedance-2.5-hlg", capability: "video" },
-            { name: "seedance-2.5-special1", capability: "video" },
-            { name: "seedance-2.5-pa-480p", capability: "video" },
-            { name: "seedance-2.5-pa-720p", capability: "video" },
-        ],
+        models: [],
     },
     {
         id: "fixed-65535-tasks",
@@ -180,46 +144,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "s65535",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: S65535_CONSOLE_URL,
-        models: [
-            { name: "gpt-image-2", capability: "image" },
-            { name: "gpt-image-2-native", capability: "image" },
-            { name: "gpt-image-2-auto", capability: "image" },
-            { name: "gpt-image-2-eco", capability: "image" },
-            { name: "gpt-image-2-n", capability: "image" },
-            { name: "gpt-image-2.5", capability: "image" },
-            { name: "gpt-image-2.5-auto", capability: "image" },
-            { name: "gpt-image-2.5-flare", capability: "image" },
-            { name: "gpt-image-2.5-flare-native", capability: "image" },
-            { name: "gpt-image-2.5-flare-auto", capability: "image" },
-            { name: "gpt-image-2.5-flare-eco", capability: "image" },
-            { name: "gpt-image-2.5-sunburst", capability: "image" },
-            { name: "gpt-image-2.5-sunburst-native", capability: "image" },
-            { name: "gpt-image-2.5-sunburst-auto", capability: "image" },
-            { name: "gpt-image-2.5-sunburst-eco", capability: "image" },
-            { name: "gpt-image-2.6-flare", capability: "image" },
-            { name: "gpt-image-2.6-flare-native", capability: "image" },
-            { name: "gpt-image-2.6-flare-eco", capability: "image" },
-            { name: "gpt-image-2.6-sunburst", capability: "image" },
-            { name: "gpt-image-2.6-sunburst-native", capability: "image" },
-            { name: "gpt-image-2.6-sunburst-eco", capability: "image" },
-            { name: "gemini-nano-banana-2.1", capability: "image" },
-            { name: "gemini-3-pro-image", capability: "image" },
-            { name: "gemini-3.1-flash-image", capability: "image" },
-            { name: "grok-imagine-image", capability: "image" },
-            { name: "grok-imagine-image-quality", capability: "image" },
-            { name: "grok-imagine-image-2.0", capability: "image" },
-            { name: "seedvr2-7b", capability: "image" },
-            { name: "seedance-2.0-native", capability: "video" },
-            { name: "seedance-2.0-fast-native", capability: "video" },
-            { name: "seedance-2.5-native", capability: "video" },
-            { name: "seedance-2-5-flash-native", capability: "video" },
-            { name: "veo-omni-3-1", capability: "video" },
-            { name: "veo-omni-flash", capability: "video" },
-            { name: "veo-omni-flash-edit", capability: "video" },
-            { name: "grok-imagine-video", capability: "video" },
-            { name: "grok-imagine-video-1.5-preview", capability: "video" },
-        ],
+        models: [],
     },
     {
         id: "fixed-65535-openai-pro",
@@ -228,18 +155,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "openai",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: S65535_CONSOLE_URL,
-        models: [
-            { name: "gpt-6.2-astra", capability: "text" },
-            { name: "gpt-6.2-sol", capability: "text" },
-            { name: "gpt-6.1-sol", capability: "text" },
-            { name: "gpt-6.1-terra", capability: "text" },
-            { name: "gpt-6-astra", capability: "text" },
-            { name: "gpt-6-sol", capability: "text" },
-            { name: "gpt-5.6-sol", capability: "text" },
-            { name: "gpt-5.6-terra", capability: "text" },
-            { name: "codex-auto-review", capability: "text" },
-        ],
+        models: [],
     },
     {
         id: "fixed-65535-gemini-std",
@@ -248,15 +166,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "gemini",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: S65535_CONSOLE_URL,
-        models: [
-            { name: "gemini-4-hydrogen", capability: "text" },
-            { name: "gemini-4-neon", capability: "text" },
-            { name: "gemini-4-argon", capability: "text" },
-            { name: "gemini-4-carbon", capability: "text" },
-            { name: "gemini-3.1-pro", capability: "text" },
-            { name: "gemini-3.8-flash", capability: "text" },
-        ],
+        models: [],
     },
     {
         id: "fixed-65535-gemini-ultra",
@@ -265,13 +177,9 @@ export const FIXED_CHANNELS: ModelChannel[] = [
         apiKey: "",
         apiFormat: "gemini",
         fixed: true,
+        presetVersion: 3,
         apiKeyUrl: S65535_CONSOLE_URL,
-        models: [
-            { name: "gemini-4-hydrogen", capability: "text" },
-            { name: "gemini-4-neon", capability: "text" },
-            { name: "gemini-4-argon", capability: "text" },
-            { name: "gemini-4-carbon", capability: "text" },
-        ],
+        models: [],
     },
 ];
 
@@ -297,7 +205,7 @@ export const defaultConfig: AiConfig = {
     vquality: "720",
     videoGenerateAudio: "true",
     videoWatermark: "false",
-    videoMode: "frames",
+    videoMode: "auto",
     systemPrompt: "",
     reasoningEffort: "auto",
     models: [],
@@ -383,7 +291,9 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
 
 export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
     if (!capability) return config.models;
-    return config.channels.flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
+    return config.channels
+        .filter((channel) => Boolean(channel.baseUrl.trim() && channel.apiKey.trim()))
+        .flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
@@ -457,7 +367,7 @@ export const useConfigStore = create<ConfigStore>()(
                         vquality: config.vquality || "720",
                         videoGenerateAudio: config.videoGenerateAudio || "true",
                         videoWatermark: config.videoWatermark || "false",
-                        videoMode: config.videoMode === "reference" ? "reference" : "frames",
+                        videoMode: normalizeVideoModeSetting(config.videoMode),
                         canvasImageCount: config.canvasImageCount || defaultConfig.canvasImageCount,
                         proxyEnabled: Boolean(config.proxyEnabled),
                         proxyUrl: config.proxyUrl || DEFAULT_LOCAL_PROXY_URL,
@@ -687,10 +597,8 @@ function normalizeChannels(config: AiConfig) {
     const fixedById = new Map(FIXED_CHANNELS.map((item) => [item.id, item]));
     const channels = persistedChannels.map((channel, index) => {
         const fixedTemplate = channel.id ? fixedById.get(channel.id) : undefined;
-        const needsPresetSync = Boolean(fixedTemplate?.presetVersion && (channel.presetVersion || 0) < fixedTemplate.presetVersion);
-        const mergedModels = needsPresetSync && fixedTemplate
-            ? normalizeChannelModels([...(channel.models || []), ...fixedTemplate.models])
-            : normalizeChannelModels(channel.models);
+        const hasKey = Boolean(channel.apiKey?.trim());
+        const mergedModels = hasKey ? normalizeChannelModels(channel.models) : [];
         return createModelChannel({
             ...channel,
             id: channel.id || (index === 0 ? "default" : `channel-${index + 1}`),

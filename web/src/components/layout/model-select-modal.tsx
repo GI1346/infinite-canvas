@@ -5,11 +5,19 @@ import { useEffect, useRef, useState } from "react";
 
 import { ModelPicker } from "@/components/model-picker";
 import { fetchChannelModelDetails } from "@/services/api/image";
-import { FIXED_CHANNELS, guessCapability, modelDisplayName, useConfigStore, type ModelCapability, type ModelChannel, type ChannelModel } from "@/stores/use-config-store";
+import { guessCapability, modelDisplayName, useConfigStore, type ModelCapability, type ModelChannel, type ChannelModel } from "@/stores/use-config-store";
 import { groupModelFamilies, modelCapabilityOptions } from "./model-catalog";
 
 const catalogStorage = localforage.createInstance({ name: "infinite-canvas", storeName: "channel_model_catalogs" });
 type CachedChannelCatalog = ChannelModel[] | { synced: boolean; models: ChannelModel[] };
+
+function defaultCapabilityForChannel(channel: ModelChannel | null): ModelCapability {
+    if (!channel) return "image";
+    if (channel.models[0]?.capability) return channel.models[0].capability;
+    if (channel.apiFormat === "sand" || channel.apiFormat === "autodl" || channel.apiFormat === "routerapi" || channel.id === "fixed-yingman-video") return "video";
+    if (channel.apiFormat === "gemini" || channel.id === "fixed-65535-openai-pro") return "text";
+    return "image";
+}
 
 type Props = { open: boolean; channel: ModelChannel | null; selectedNames: string[]; fetchOnOpen?: boolean; onConfirm: (names: string[], details: ChannelModel[]) => void; onClose: () => void; embedded?: boolean; refreshKey?: number; onEditModel?: (name: string) => void };
 
@@ -18,6 +26,7 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
     const requestId = useRef(0);
     const config = useConfigStore((state) => state.config);
     const updateConfig = useConfigStore((state) => state.updateConfig);
+    const hasCredentials = Boolean(channel?.baseUrl.trim() && channel?.apiKey.trim());
     const [details, setDetails] = useState<ChannelModel[]>([]);
     const [syncedCatalog, setSyncedCatalog] = useState(false);
     const [selected, setSelected] = useState<Set<string>>(new Set());
@@ -37,22 +46,29 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
 
     useEffect(() => {
         if (!open) return;
-        setDetails(channel?.models || []);
+        setDetails(hasCredentials ? channel?.models || [] : []);
         setSyncedCatalog(false);
-        setSelected(new Set(selectedNames));
-        setCapability(embedded ? channel?.models[0]?.capability || "image" : "all");
+        setSelected(hasCredentials ? new Set(selectedNames) : new Set());
+        setCapability(embedded ? defaultCapabilityForChannel(channel) : "all");
         setOnlySelected(false);
         setSearch("");
         setManual("");
         setLoading(false);
         setLoadError("");
         setCollapsed(new Set());
-        if (fetchOnOpen) void fetchModels();
+        if (fetchOnOpen && hasCredentials) void fetchModels();
         return () => { requestId.current += 1; };
     }, [open, channel?.id]);
 
     useEffect(() => {
         if (!open || !catalogKey) return;
+        if (!hasCredentials) {
+            setDetails([]);
+            setSyncedCatalog(false);
+            setSelected(new Set());
+            setLoading(false);
+            return;
+        }
         const id = requestId.current;
         let active = true;
         void catalogStorage.getItem<CachedChannelCatalog>(catalogKey).then((cached) => {
@@ -66,13 +82,18 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
             }
         }).catch(() => undefined);
         return () => { active = false; requestId.current += 1; setLoading(false); };
-    }, [open, catalogKey, channel?.apiKey]);
+    }, [open, catalogKey, hasCredentials, channel?.apiKey]);
     useEffect(() => { if (open && embedded && refreshKey) void fetchModels(); }, [refreshKey]);
-    useEffect(() => { if (embedded) { const next = new Set(selectedNames); selectedRef.current = next; setSelected(next); } }, [embedded, selectedNames.join("\n")]);
+    useEffect(() => {
+        if (embedded) {
+            const next = hasCredentials ? new Set(selectedNames) : new Set<string>();
+            selectedRef.current = next;
+            setSelected(next);
+        }
+    }, [embedded, hasCredentials, selectedNames.join("\n")]);
 
-    const fixedPresetModels = channel?.id ? FIXED_CHANNELS.find((item) => item.id === channel.id)?.models || [] : [];
     const channelOverrideMap = new Map((channel?.models || []).map((model) => [model.name, model]));
-    const baseModels = syncedCatalog ? details : [...fixedPresetModels, ...details, ...(channel?.models || [])];
+    const baseModels = !hasCredentials ? [] : syncedCatalog ? details : [...details, ...(channel?.models || [])];
     const models = Array.from(
         new Map(
             baseModels.map((model) => {
@@ -95,6 +116,7 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
         if (embedded) onConfirm(source.filter((model) => next.has(model.name)).map((model) => model.name), source);
     };
     const addManual = () => {
+        if (!hasCredentials) return;
         const name = manual.trim();
         if (!name) return;
         const source = models.some((model) => model.name === name) ? models : [...models, { name, capability: capability === "all" ? guessCapability(name) : capability }];
@@ -134,6 +156,9 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
             if (embedded && (removedCount > 0 || nextSelectedNames.length > 0)) {
                 onConfirm(nextSelectedNames, nextModels);
             }
+            if (capability !== "all" && nextModels.length > 0 && !nextModels.some((model) => model.capability === capability)) {
+                setCapability(nextModels[0].capability);
+            }
             if (removedCount > 0) {
                 message.success(`已同步服务端 ${nextModels.length} 个模型，并自动取消勾选 ${removedCount} 个已下线模型`);
             } else {
@@ -151,7 +176,7 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
             <div><h3 className="text-sm font-semibold">模型筛选</h3><p className="mt-1 text-xs text-muted-foreground">共 {models.length} 个模型 · 已选 <span key={selected.size} className="bf-digit-roll font-mono text-primary">{selected.size}</span> 个</p></div>
             {!embedded && <Button icon={<RefreshCw className="size-4" />} loading={loading} onClick={() => void fetchModels()}>更新模型</Button>}
         </div>
-        <div className="mt-5 flex gap-2 border-t border-border pt-4"><Input aria-label="手动添加模型 ID" value={manual} onChange={(event) => setManual(event.target.value)} onPressEnter={addManual} placeholder="手动输入模型 ID" /><Button icon={<Plus className="size-4" />} onClick={addManual}>添加模型</Button></div>
+        <div className="mt-5 flex gap-2 border-t border-border pt-4"><Input aria-label="手动添加模型 ID" value={manual} onChange={(event) => setManual(event.target.value)} onPressEnter={addManual} disabled={!hasCredentials} placeholder={hasCredentials ? "手动输入模型 ID" : "请先填写 API Key 再拉取或添加模型"} /><Button icon={<Plus className="size-4" />} disabled={!hasCredentials} onClick={addManual}>添加模型</Button></div>
         <div className="my-5 border-b border-border pb-4"><Segmented aria-label="模型类型" value={capability} options={modelCapabilityOptions.filter((option) => !embedded || option.value !== "all").map((option) => ({ ...option, label: <span>{option.label} <span className="ml-1 text-xs opacity-60">{models.filter((model) => option.value === "all" || model.capability === option.value).length}</span></span> }))} onChange={(value) => setCapability(value as ModelCapability | "all")} /></div>
         <div className="my-4 flex flex-wrap items-center gap-3">
             <Input aria-label="搜索模型" className="min-w-48 flex-1" prefix={<Search className="size-4" />} value={search} onChange={(event) => setSearch(event.target.value)} placeholder="搜索模型名称或 ID" allowClear />
@@ -173,7 +198,7 @@ export function ModelSelectModal({ open, channel, selectedNames, fetchOnOpen = f
                     })}</div>}
                 </section>;
             })}
-            {!visible.length && <div className="py-12 text-center text-sm text-muted-foreground">{loading ? "正在读取当前渠道的模型…" : "没有匹配的模型，可更新列表或手动添加"}</div>}
+            {!visible.length && <div className="py-12 text-center text-sm text-muted-foreground">{loading ? "正在读取当前渠道的模型…" : !hasCredentials ? "请先在上方填写接口地址和独立 API Key，再点击「更新模型」拉取可用模型" : "暂无模型，请点击右上角「更新模型」拉取服务端模型或手动添加"}</div>}
         </div>
 
     </>;

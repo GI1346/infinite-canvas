@@ -11,6 +11,7 @@ import {
     parseAspectRatio,
     parsePixelSize,
     parseVideoResolution,
+    resolveEffectiveVideoMode,
     videoDurationRangeForModel,
 } from "@/lib/media-size";
 import { getMediaBlob, resolveMediaUrl } from "@/services/file-storage";
@@ -56,8 +57,8 @@ type AutoDLInputRule = {
     default?: unknown;
     min?: number;
     max?: number;
-    options?: string[];
-    accept_types?: string[];
+    options?: unknown;
+    accept_types?: unknown;
 };
 
 const autodlRulesCache = new Map<string, Record<string, AutoDLInputRule>>();
@@ -150,8 +151,9 @@ export async function createSandVideoTask(
     const modelName = modelOptionName(model) || "magi-2";
     const videos = await Promise.all((options?.videos || []).map((video) => referenceMediaToFile(video, "ref.mp4", "invalidReferenceVideo", options)));
     const audios = await Promise.all((options?.audios || []).map((audio) => referenceMediaToFile(audio, "ref.mp3", "invalidReferenceAudio", options)));
-    const frameMode = config.videoMode !== "reference" && references.length > 0 && references.length <= 2 && !videos.length && !audios.length;
-    const useArk = isSandArkBaseUrl(config.baseUrl) || frameMode;
+    const mode = resolveEffectiveVideoMode(config.videoMode, references.length, videos.length + audios.length);
+    const frameMode = mode === "first" || mode === "last" || mode === "frames";
+    const useArk = isSandArkBaseUrl(config.baseUrl) || (frameMode && references.length > 0);
     const duration = clampSandDuration(config.videoSeconds);
     const ratio = resolveSandRatio(config.size);
     const generateAudio = boolConfig(config.videoGenerateAudio, true);
@@ -162,24 +164,30 @@ export async function createSandVideoTask(
             const content: Array<Record<string, unknown>> = [];
             if (trimmedPrompt) content.push({ type: "text", text: trimmedPrompt });
 
-            const imageUrls = await Promise.all(
-                references.slice(0, 10).map(async (image) => {
-                    const dataUrl = await imageToDataUrl(image);
-                    if (isSandArkBaseUrl(config.baseUrl)) return dataUrl;
-                    try {
-                        const file = await dataUrlToFile({ ...image, dataUrl });
-                        const id = await uploadSandAsset(config, file, options?.signal);
-                        return `asset://${id}`;
-                    } catch {
-                        return dataUrl;
-                    }
-                }),
-            );
+            const imageUrls = mode === "text"
+                ? []
+                : await Promise.all(
+                    references.slice(0, 10).map(async (image) => {
+                        const dataUrl = await imageToDataUrl(image);
+                        if (isSandArkBaseUrl(config.baseUrl)) return dataUrl;
+                        try {
+                            const file = await dataUrlToFile({ ...image, dataUrl });
+                            const id = await uploadSandAsset(config, file, options?.signal);
+                            return `asset://${id}`;
+                        } catch {
+                            return dataUrl;
+                        }
+                    }),
+                );
 
-            if (frameMode) {
+            if (mode === "first") {
+                if (imageUrls[0]) content.push({ type: "image_url", role: "first_frame", image_url: { url: imageUrls[0] } });
+            } else if (mode === "last") {
+                if (imageUrls[0]) content.push({ type: "image_url", role: "last_frame", image_url: { url: imageUrls[0] } });
+            } else if (mode === "frames") {
                 if (imageUrls[0]) content.push({ type: "image_url", role: "first_frame", image_url: { url: imageUrls[0] } });
                 if (imageUrls[1]) content.push({ type: "image_url", role: "last_frame", image_url: { url: imageUrls[1] } });
-            } else {
+            } else if (mode === "reference") {
                 imageUrls.forEach((url) => content.push({ type: "image_url", role: "reference_image", image_url: { url } }));
                 for (const videoFile of videos.slice(0, 5)) {
                     const id = await uploadSandAsset(config, videoFile, options?.signal);
@@ -319,11 +327,18 @@ export async function verifySandChannel(channel: Pick<ModelChannel, "baseUrl" | 
     }
 }
 
-export function fetchSandModels(channel?: Pick<ModelChannel, "models">): ChannelModel[] {
+export async function fetchSandModels(channel?: Pick<ModelChannel, "baseUrl" | "apiKey" | "models">): Promise<ChannelModel[]> {
+    if (!channel?.apiKey?.trim()) {
+        throw new Error("请先填写 Sand AI API Key");
+    }
+    const verification = await verifySandChannel({ baseUrl: channel.baseUrl || "https://api.sand.ai", apiKey: channel.apiKey });
+    if (!verification.reachable || !verification.authenticated) {
+        throw new Error(verification.detail || "Sand AI API Key 验证失败，无法拉取模型");
+    }
     const defaults: ChannelModel[] = [{ name: "magi-2", capability: "video" }];
     const map = new Map<string, ChannelModel>();
     defaults.forEach((m) => map.set(m.name, m));
-    (channel?.models || []).forEach((m) => map.set(m.name, m));
+    (channel.models || []).forEach((m) => map.set(m.name, m));
     return Array.from(map.values());
 }
 
@@ -465,7 +480,9 @@ async function fetchAutoDLWorkflowRules(
 
 function autodlSlotKind(rule: AutoDLInputRule): "image" | "audio" | "video" | null {
     if (rule.type === "image" || rule.type === "audio" || rule.type === "video") return rule.type;
-    for (const mime of rule.accept_types || []) {
+    const accepts = Array.isArray(rule.accept_types) ? rule.accept_types : [];
+    for (const mime of accepts) {
+        if (typeof mime !== "string") continue;
         if (mime.startsWith("image/")) return "image";
         if (mime.startsWith("audio/")) return "audio";
         if (mime.startsWith("video/")) return "video";
@@ -477,11 +494,59 @@ function naturalCompare(a: string, b: string) {
     return a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
 }
 
-function detectOrientation(option: string): "landscape" | "portrait" | "square" | null {
-    if (/横|landscape/i.test(option)) return "landscape";
-    if (/竖|portrait/i.test(option)) return "portrait";
-    if (/1:1|方|square/i.test(option)) return "square";
-    const dims = option.match(/(\d{3,4})\s*[*xX×]\s*(\d{3,4})/);
+type NormalizedAutoDLOption = {
+    value: string | number;
+    text: string;
+};
+
+function normalizeAutoDLOptionItem(item: unknown): NormalizedAutoDLOption | null {
+    if (typeof item === "string") {
+        const trimmed = item.trim();
+        return trimmed ? { value: item, text: trimmed } : null;
+    }
+    if (typeof item === "number" && Number.isFinite(item)) {
+        return { value: item, text: String(item) };
+    }
+    if (!item || typeof item !== "object") return null;
+    const record = item as Record<string, unknown>;
+    const rawValue = [record.value, record.id, record.key, record.name, record.label].find(
+        (candidate): candidate is string | number =>
+            (typeof candidate === "string" && candidate.trim() !== "") ||
+            (typeof candidate === "number" && Number.isFinite(candidate)),
+    );
+    const text = [record.label, record.title, record.name, record.text, record.description, record.value, record.id, record.key]
+        .filter(
+            (candidate): candidate is string | number =>
+                (typeof candidate === "string" && candidate.trim() !== "") ||
+                (typeof candidate === "number" && Number.isFinite(candidate)),
+        )
+        .map(String)
+        .join(" ");
+    if (rawValue === undefined) return null;
+    return { value: rawValue, text: text || String(rawValue) };
+}
+
+function normalizeAutoDLOptions(rawOptions: unknown): NormalizedAutoDLOption[] {
+    if (Array.isArray(rawOptions)) {
+        return rawOptions.map(normalizeAutoDLOptionItem).filter((item): item is NormalizedAutoDLOption => Boolean(item));
+    }
+    if (rawOptions && typeof rawOptions === "object") {
+        const record = rawOptions as Record<string, unknown>;
+        const nested = [record.choices, record.options, record.values, record.items].find(Array.isArray);
+        if (nested) return normalizeAutoDLOptions(nested);
+        return Object.entries(record)
+            .filter(([, v]) => typeof v === "string" || (typeof v === "number" && Number.isFinite(v)))
+            .map(([k, v]) => ({ value: k, text: `${k} ${String(v)}` }));
+    }
+    return [];
+}
+
+function detectOrientation(option: unknown): "landscape" | "portrait" | "square" | null {
+    const text = typeof option === "string" ? option : String(option ?? "");
+    if (/横|landscape/i.test(text)) return "landscape";
+    if (/竖|portrait/i.test(text)) return "portrait";
+    if (/1:1|方|square/i.test(text)) return "square";
+    const dims = text.match(/(\d{3,4})\s*[*xX×]\s*(\d{3,4})/);
     if (dims) {
         const w = Number(dims[1]);
         const h = Number(dims[2]);
@@ -491,15 +556,22 @@ function detectOrientation(option: string): "landscape" | "portrait" | "square" 
     return null;
 }
 
-function detectResolutionTier(option: string): number {
-    const pMatch = option.match(/(\d{3,4})\s*p/i);
+function detectResolutionTier(option: unknown): number {
+    const text = typeof option === "string" ? option : String(option ?? "");
+    const pMatch = text.match(/(\d{3,4})\s*p/i);
     if (pMatch) return Number(pMatch[1]);
-    const dims = option.match(/(\d{3,4})\s*[*xX×]\s*(\d{3,4})/);
+    const dims = text.match(/(\d{3,4})\s*[*xX×]\s*(\d{3,4})/);
     if (dims) return Math.min(Number(dims[1]), Number(dims[2]));
     return 768;
 }
 
-function pickAutoDLResolution(options: string[], vquality: string | undefined, size: string | undefined, fallback?: string): string | undefined {
+function pickAutoDLResolution(
+    rawOptions: unknown,
+    vquality: string | undefined,
+    size: string | undefined,
+    fallback?: string | number,
+): string | number | undefined {
+    const options = normalizeAutoDLOptions(rawOptions);
     if (!options.length) return fallback;
     const ratio = inferVideoRatio(size || "16:9");
     const desiredOrientation: "landscape" | "portrait" | "square" =
@@ -510,8 +582,8 @@ function pickAutoDLResolution(options: string[], vquality: string | undefined, s
     let best = options[0];
     let bestScore = Infinity;
     for (const option of options) {
-        const orient = detectOrientation(option);
-        const tier = detectResolutionTier(option);
+        const orient = detectOrientation(option.text);
+        const tier = detectResolutionTier(option.text);
         const orientPenalty = orient === desiredOrientation ? 0 : orient === null ? 500 : 2000;
         const tierDiff = Math.abs(tier - desiredTier);
         const score = orientPenalty + tierDiff;
@@ -520,7 +592,7 @@ function pickAutoDLResolution(options: string[], vquality: string | undefined, s
             best = option;
         }
     }
-    return best;
+    return best.value;
 }
 
 async function buildAutoDLBody(
@@ -544,34 +616,41 @@ async function buildAutoDLBody(
         const durationField = "duration" in rules ? "duration" : "audio_duration" in rules ? "audio_duration" : null;
         if (durationField) {
             const rule = rules[durationField];
-            const raw = Math.round(Number(config.videoSeconds) || Number(rule.default) || 5);
-            const min = typeof rule.min === "number" ? rule.min : 1;
-            const max = typeof rule.max === "number" ? rule.max : 15;
+            const raw = Math.round(Number(config.videoSeconds) || Number(rule?.default) || 5);
+            const min = typeof rule?.min === "number" ? rule.min : 1;
+            const max = typeof rule?.max === "number" ? rule.max : 15;
             body[durationField] = Math.max(min, Math.min(max, raw));
         }
 
-        if ("resolution" in rules) {
+        if ("resolution" in rules && rules.resolution && typeof rules.resolution === "object") {
             const rule = rules.resolution;
-            const picked = Array.isArray(rule.options) && rule.options.length
-                ? pickAutoDLResolution(rule.options, config.vquality, config.size, typeof rule.default === "string" ? rule.default : undefined)
-                : typeof rule.default === "string"
-                  ? rule.default
-                  : undefined;
-            if (picked) body.resolution = picked;
+            const fallbackDefault =
+                typeof rule.default === "string" || typeof rule.default === "number" ? rule.default : undefined;
+            const picked = pickAutoDLResolution(rule.options, config.vquality, config.size, fallbackDefault);
+            if (picked !== undefined && String(picked).trim() !== "") body.resolution = picked;
         }
 
-        const imageQueue = [...imageUrls];
-        const videoQueue = [...videoUrls];
-        const audioQueue = [...audioUrls];
+        const mode = resolveEffectiveVideoMode(config.videoMode, imageUrls.length, videoUrls.length + audioUrls.length);
+        const imageQueue = mode === "text" ? [] : [...imageUrls];
+        const videoQueue = mode === "reference" ? [...videoUrls] : [];
+        const audioQueue = mode === "reference" ? [...audioUrls] : [];
 
-        // Fill explicit first_frame / last_frame before numbered ref_image_* slots
-        if ("first_frame" in rules && imageQueue.length) body.first_frame = imageQueue.shift();
-        if ("last_frame" in rules && imageQueue.length) body.last_frame = imageQueue.shift();
+        // Fill explicit first_frame / last_frame according to effective video mode before numbered ref_image_* slots
+        if (mode === "first") {
+            if ("first_frame" in rules && imageQueue.length) body.first_frame = imageQueue.shift();
+        } else if (mode === "last") {
+            if ("last_frame" in rules && imageQueue.length) body.last_frame = imageQueue.shift();
+        } else if (mode === "frames") {
+            if ("first_frame" in rules && imageQueue.length) body.first_frame = imageQueue.shift();
+            if ("last_frame" in rules && imageQueue.length) body.last_frame = imageQueue.shift();
+        }
 
         const sortedNames = Object.keys(rules).sort(naturalCompare);
         for (const name of sortedNames) {
             if (name in body) continue;
             const rule = rules[name];
+            if (!rule || typeof rule !== "object") continue;
+            if ((mode === "last" && name === "first_frame" && !rule.required) || (mode === "first" && name === "last_frame" && !rule.required)) continue;
             const kind = autodlSlotKind(rule);
             if (kind === "image" && imageQueue.length) {
                 body[name] = imageQueue.shift();
@@ -586,7 +665,7 @@ async function buildAutoDLBody(
 
         // Validate required inputs before sending a billable task
         for (const [name, rule] of Object.entries(rules)) {
-            if (!rule.required) continue;
+            if (!rule || typeof rule !== "object" || !rule.required) continue;
             const value = body[name];
             const missing = value === undefined || value === null || String(value).trim() === "";
             if (!missing) continue;
@@ -608,18 +687,26 @@ async function buildAutoDLBody(
     const tier = Number(parseVideoResolution(config.vquality)) >= 720 ? "768p" : "480p";
     const suffix = ratio === "9:16" || ratio === "3:4" ? "竖" : "横";
     body.resolution = `${tier}${suffix}`;
-    if (config.videoMode !== "reference" && imageUrls.length === 2 && /lightx2v$|b99_002$/i.test(workflowId)) {
+    const fallbackMode = resolveEffectiveVideoMode(config.videoMode, imageUrls.length, videoUrls.length + audioUrls.length);
+    if (fallbackMode === "last" && imageUrls[0]) {
+        body.last_frame = imageUrls[0];
+    } else if (fallbackMode === "first" && imageUrls[0]) {
+        if (/lightx2v$|b99_002$/i.test(workflowId)) body.first_frame = imageUrls[0];
+        else body.ref_image_0 = imageUrls[0];
+    } else if (fallbackMode === "frames" && imageUrls.length >= 1 && /lightx2v$|b99_002$/i.test(workflowId)) {
         body.first_frame = imageUrls[0];
-        body.last_frame = imageUrls[1];
-    } else {
+        if (imageUrls[1]) body.last_frame = imageUrls[1];
+    } else if (fallbackMode !== "text") {
         imageUrls.slice(0, 9).forEach((url, idx) => {
             body[`ref_image_${idx}`] = url;
         });
     }
-    audioUrls.slice(0, 3).forEach((url, idx) => {
-        body[`ref_audio_${idx}`] = url;
-    });
-    if (videoUrls[0]) body.ref_video = videoUrls[0];
+    if (fallbackMode === "reference") {
+        audioUrls.slice(0, 3).forEach((url, idx) => {
+            body[`ref_audio_${idx}`] = url;
+        });
+        if (videoUrls[0]) body.ref_video = videoUrls[0];
+    }
     return body;
 }
 
@@ -1389,8 +1476,15 @@ export async function createS65535VideoTask(
                 input.aspect_ratio = ratio;
             }
         }
-        if (imageDataUrls.length > 0) {
-            if (config.videoMode !== "reference" && imageDataUrls.length <= 2) {
+        const mode = resolveEffectiveVideoMode(config.videoMode, imageDataUrls.length, videoRefs.length + audioRefs.length);
+        if (imageDataUrls.length > 0 && mode !== "text") {
+            if (mode === "first") {
+                input.input_mode = "first_frame";
+                input.input_reference = { image_url: imageDataUrls[0] };
+            } else if (mode === "last") {
+                input.input_mode = "first_frame";
+                input.last_frame_url = imageDataUrls[0];
+            } else if (mode === "frames") {
                 input.input_mode = "first_frame";
                 input.input_reference = { image_url: imageDataUrls[0] };
                 if (imageDataUrls[1]) input.last_frame_url = imageDataUrls[1];
@@ -1399,8 +1493,10 @@ export async function createS65535VideoTask(
                 input.reference_image_urls = imageDataUrls;
             }
         }
-        if (videoRefs[0]) input.video = videoRefs[0];
-        if (audioRefs.length) input.audio_urls = audioRefs;
+        if (mode === "reference") {
+            if (videoRefs[0]) input.video = videoRefs[0];
+            if (audioRefs.length) input.audio_urls = audioRefs;
+        }
 
         const created = (
             await axios.post<S65535TaskPayload>(

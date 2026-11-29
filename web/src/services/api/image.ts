@@ -898,7 +898,7 @@ function readModelListError(error: unknown) {
 export async function fetchImageModels(config: Pick<AiConfig, "baseUrl" | "apiKey" | "apiFormat">) {
     try {
         if (config.apiFormat === "sand") {
-            return fetchSandModels().map((m) => m.name);
+            return (await fetchSandModels({ baseUrl: config.baseUrl, apiKey: config.apiKey, models: [] })).map((m) => m.name);
         }
         if (config.apiFormat === "autodl") {
             return (await fetchAutoDLModels({ baseUrl: config.baseUrl, apiKey: config.apiKey, models: [] })).map((m) => m.name);

@@ -9,7 +9,7 @@ import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { buildCanvasResourceReferences, getGroupResourceNodes, orderReferenceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { VIDEO_QUICK_CAMERA_CHIPS } from "@/lib/canvas/video-presets";
-import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, videoDurationRangeForModel, videoDurationStopsForRange, videoRatioOptions, videoResolutionStopsForModel } from "@/lib/media-size";
+import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, resolveEffectiveVideoMode, videoDurationRangeForModel, videoDurationStopsForRange, videoRatioOptions, videoResolutionStopsForModel, type VideoExplicitMode } from "@/lib/media-size";
 import { boolConfig, decodeChannelModel, modelOptionName, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -76,7 +76,7 @@ export function CanvasVideoNodePanel({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [node.id]);
 
-    const videoMode = normalizeVideoModeValue(config.videoMode);
+    const selectedVideoMode = normalizeVideoModeValue(config.videoMode);
     const channelApiFormatFor = (modelValue: string | undefined) => {
         const decoded = decodeChannelModel(modelValue || "");
         return decoded ? globalConfig.channels.find((item) => item.id === decoded.channelId)?.apiFormat : undefined;
@@ -92,7 +92,6 @@ export function CanvasVideoNodePanel({
     const ratio = inferVideoRatio(node.metadata?.size || "16:9");
     const seconds = clampVideoSecondsToRange(config.videoSeconds || "6", durationRange);
     const generateAudio = boolConfig(config.videoGenerateAudio, true);
-    const watermark = boolConfig(config.videoWatermark, false);
 
     const upstreamNodes = useMemo(
         () => connectedNodes.flatMap((input) => (input.type === CanvasNodeType.Group ? getGroupResourceNodes(input.id, nodes) : [input])),
@@ -102,11 +101,16 @@ export function CanvasVideoNodePanel({
         () => orderReferenceNodes(upstreamNodes.filter((item) => item.type === CanvasNodeType.Image && Boolean(item.metadata?.content)), node.metadata?.referenceNodeOrder),
         [upstreamNodes, node.metadata?.referenceNodeOrder],
     );
+    const nonImageMediaCount = useMemo(
+        () => upstreamNodes.filter((item) => (item.type === CanvasNodeType.Video || item.type === CanvasNodeType.Audio) && Boolean(item.metadata?.content)).length,
+        [upstreamNodes],
+    );
+    const effectiveVideoMode = resolveEffectiveVideoMode(selectedVideoMode, orderedImageNodes.length, nonImageMediaCount);
     const imageNumbers = useMemo(
         () => new Map(mentionReferences.filter((item) => item.active && item.kind === "image").map(({ nodeId }, index) => [nodeId, index + 1])),
         [mentionReferences],
     );
-    const canGenerate = Boolean(prompt.trim()) || buildCanvasResourceReferences(upstreamNodes).some((ref) => Boolean(ref.text?.trim()));
+    const canGenerate = Boolean(prompt.trim()) || (effectiveVideoMode !== "text" && buildCanvasResourceReferences(upstreamNodes).some((ref) => Boolean(ref.text?.trim())));
 
     const updatePrompt = (value: string) => {
         setPrompt(value);
@@ -200,22 +204,42 @@ export function CanvasVideoNodePanel({
             onPointerDown={stop}
             onWheel={stop}
         >
-            {/* 顶栏：模式切换 + 角色库 / 运镜 / 预设提示词 / 画布参考 + 放大/收起 */}
+            {/* 顶栏：5 种可选模式（可不选自动识别）+ 角色库 / 运镜 / 预设提示词 / 画布参考 + 放大/收起 */}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-                <div className="inline-flex shrink-0 rounded-xl p-0.5 text-[11px] font-medium" style={{ background: theme.glass.inset }}>
-                    {([["frames", "首尾帧"], ["reference", "多图参考"]] as const).map(([value, label]) => (
-                        <button
-                            key={value}
-                            type="button"
-                            disabled={isRunning}
-                            className="rounded-lg px-2 py-1 transition"
-                            style={videoMode === value ? { background: theme.node.panel, color: theme.accent.base } : { color: theme.node.muted }}
-                            onClick={() => onConfigChange(node.id, { videoMode: value })}
-                        >
-                            {label}
-                        </button>
-                    ))}
+                <div className="inline-flex shrink-0 flex-wrap items-center rounded-xl p-0.5 text-[11px] font-medium" style={{ background: theme.glass.inset }} role="group" aria-label="视频生成模式（可选）">
+                    {([
+                        ["text", "文生视频"],
+                        ["first", "首帧"],
+                        ["last", "尾帧"],
+                        ["frames", "首尾帧"],
+                        ["reference", "全能参考"],
+                    ] as ReadonlyArray<readonly [VideoExplicitMode, string]>).map(([value, label]) => {
+                        const active = selectedVideoMode === value;
+                        return (
+                            <button
+                                key={value}
+                                type="button"
+                                aria-pressed={active}
+                                title={active ? `已选「${label}」（再次点击取消并按连线自动识别）` : `锁定为「${label}」模式`}
+                                disabled={isRunning}
+                                className="rounded-lg px-2 py-1 transition"
+                                style={active ? { background: theme.node.panel, color: theme.accent.base } : { color: theme.node.muted }}
+                                onClick={() => onConfigChange(node.id, { videoMode: active ? "auto" : value })}
+                            >
+                                {label}
+                            </button>
+                        );
+                    })}
                 </div>
+                {selectedVideoMode === "auto" && (
+                    <span
+                        className="inline-flex shrink-0 items-center rounded-lg border border-dashed px-1.5 py-0.5 text-[10px]"
+                        style={{ borderColor: theme.node.stroke, color: theme.node.muted }}
+                        title="未选择固定模式，直接按画布连线自动识别发送"
+                    >
+                        自动·{effectiveVideoMode === "text" ? "文生" : effectiveVideoMode === "first" ? "首帧" : "全能"}
+                    </span>
+                )}
                 {onStartReferenceSelection && (
                     <button type="button" disabled={isRunning} className={toolChipClass} style={{ background: theme.glass.inset, color: theme.node.text }} onClick={() => { if (large) close(); onStartReferenceSelection(node.id); }}>
                         <ImagePlus className="size-3.5" />画布参考
@@ -252,8 +276,34 @@ export function CanvasVideoNodePanel({
 
             {(large || !collapsed) && (
                 <>
-                    {/* 参考素材区：首尾帧双槽（支持一键互换）或 多图参考胶片条 */}
-                    {videoMode === "frames" ? (
+                    {/* 参考素材区：按「选定模式」或「未选时的连线自动状态」展示 */}
+                    {effectiveVideoMode === "text" ? (
+                        selectedVideoMode === "text" && (orderedImageNodes.length > 0 || nonImageMediaCount > 0) ? (
+                            <div className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px]" style={{ borderColor: theme.glass.insetBorder, background: theme.glass.inset, color: theme.node.muted }}>
+                                <span>已选「文生视频」：生成时将忽略画布连入的 {orderedImageNodes.length + nonImageMediaCount} 个媒体素材。</span>
+                                <button type="button" disabled={isRunning} className="shrink-0 font-medium underline hover:opacity-80 disabled:opacity-40" style={{ color: theme.accent.base }} onClick={() => onConfigChange(node.id, { videoMode: "auto" })}>
+                                    取消锁定
+                                </button>
+                            </div>
+                        ) : null
+                    ) : effectiveVideoMode === "first" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                            {renderFrameSlot("首帧", theme.accent.base, orderedImageNodes[0])}
+                            {(orderedImageNodes.length > 1 || nonImageMediaCount > 0) && (
+                                <span className="text-[11px]" style={{ color: theme.node.muted }}>
+                                    仅使用第 1 张作首帧（其余 {orderedImageNodes.length - 1 + nonImageMediaCount} 个连线素材将不发送）
+                                </span>
+                            )}
+                        </div>
+                    ) : effectiveVideoMode === "last" ? (
+                        <div className="flex flex-wrap items-center gap-2">
+                            {renderFrameSlot("尾帧", "#38bdf8", orderedImageNodes[0])}
+                            <span className="text-[11px]" style={{ color: theme.node.muted }}>
+                                仅传结尾帧 (last_frame)
+                                {orderedImageNodes.length > 1 || nonImageMediaCount > 0 ? `，已忽略其余 ${orderedImageNodes.length - 1 + nonImageMediaCount} 个素材` : ""}
+                            </span>
+                        </div>
+                    ) : effectiveVideoMode === "frames" ? (
                         <div className="flex items-center gap-1.5">
                             {renderFrameSlot("首帧", theme.accent.base, orderedImageNodes[0])}
                             <button
@@ -269,11 +319,22 @@ export function CanvasVideoNodePanel({
                             </button>
                             {renderFrameSlot("尾帧（可选）", "#38bdf8", orderedImageNodes[1])}
                         </div>
-                    ) : (
+                    ) : orderedImageNodes.length > 0 || nonImageMediaCount > 0 ? (
                         <>
                             {imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} />}
                             <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} />
                         </>
+                    ) : (
+                        <button
+                            type="button"
+                            disabled={isRunning}
+                            className="flex h-10 w-full items-center justify-center gap-1.5 rounded-xl border border-dashed text-[11px] transition hover:opacity-80 disabled:opacity-40"
+                            style={{ borderColor: theme.node.stroke, background: theme.glass.inset, color: theme.node.muted }}
+                            onClick={() => (onStartReferenceSelection ? onStartReferenceSelection(node.id) : setCharacterModalOpen(true))}
+                        >
+                            <ImagePlus className="size-3.5" style={{ color: theme.accent.base }} />
+                            <span>全能参考：从画布连入多张图片、视频或音频（也可点击选择画布素材）</span>
+                        </button>
                     )}
 
                     {/* 提示词与运镜快捷词 */}
@@ -446,17 +507,6 @@ export function CanvasVideoNodePanel({
                             >
                                 {generateAudio ? <Volume2 className="size-3.5" /> : <VolumeX className="size-3.5" />}
                                 <span>{generateAudio ? "音频" : "静音"}</span>
-                            </button>
-                            <button
-                                type="button"
-                                aria-label="视频水印开关"
-                                title={watermark ? "生成结果带水印" : "生成结果无水印"}
-                                disabled={isRunning}
-                                className="inline-flex h-7 items-center justify-center rounded-lg px-2 text-[11px] font-medium leading-none transition hover:opacity-85 disabled:opacity-45"
-                                style={watermark ? { background: "rgba(245,158,11,0.16)", color: "#f59e0b" } : { color: theme.node.muted }}
-                                onClick={() => onConfigChange(node.id, { watermark: watermark ? "false" : "true" })}
-                            >
-                                {watermark ? "水印" : "无水印"}
                             </button>
                         </div>
                         <button

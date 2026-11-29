@@ -388,6 +388,22 @@ export function readVideoDimensions(size: string, resolution: string, ratio: str
     return parsePixelSize(computed) || { width: 0, height: 0 };
 }
 
+export type VideoExplicitMode = "text" | "first" | "last" | "frames" | "reference";
+export type VideoModeSetting = "auto" | VideoExplicitMode;
+
+export function normalizeVideoModeSetting(value: string | undefined): VideoModeSetting {
+    if (value === "text" || value === "first" || value === "last" || value === "frames" || value === "reference") return value;
+    return "auto";
+}
+
+export function resolveEffectiveVideoMode(mode: string | undefined, imageCount: number, mediaCount = 0): VideoExplicitMode {
+    const normalized = normalizeVideoModeSetting(mode);
+    if (normalized !== "auto") return normalized;
+    if (imageCount === 0 && mediaCount === 0) return "text";
+    if (imageCount === 1 && mediaCount === 0) return "first";
+    return "reference";
+}
+
 function evenRound(value: number) {
     return Math.max(2, Math.round(value / 2) * 2);
 }
