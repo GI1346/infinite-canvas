@@ -230,7 +230,7 @@ export function CharacterRecipeNode({ ctx }: { ctx: CanvasNodeContext }) {
     const hud = "pointer-events-auto rounded-full bg-black/55 text-white ring-1 ring-inset ring-white/20 backdrop-blur-md";
     const styleLabels = ["跟随参考", "写实写真", "二次元", "3D 渲染"];
     const activeStyle = Math.max(0, styles.indexOf(recipe.style || styles[0]));
-    return <div data-node-scroll className={`thin-scrollbar flex h-full min-h-0 flex-col overflow-y-auto rounded-[14px] text-xs ${compact ? "p-3" : "p-3.5"}`} style={{ color: theme.node.text, background: theme.node.panel }}>
+    return <div data-node-scroll className={`thin-scrollbar flex h-full min-h-0 w-full min-w-0 flex-col overflow-y-auto rounded-[14px] text-xs ${compact ? "p-3" : "p-3.5"}`} style={{ color: theme.node.text, background: theme.node.panel }}>
         <header className={`flex shrink-0 items-center justify-between gap-1.5 ${compact ? "mb-1.5" : "mb-2.5"}`}>
             <div className="flex min-w-0 items-center gap-1.5">
                 <span className="inline-flex shrink-0 items-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-semibold" style={accent}><Sparkles size={12} />角色合成台</span>

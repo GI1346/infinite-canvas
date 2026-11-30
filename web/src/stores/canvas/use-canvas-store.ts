@@ -218,8 +218,8 @@ export function stopCanvasImageTask(task: RunningGenerationTask, reason = "å·²å
         const ids = new Set([current.nodeId, current.targetNodeId]);
         return { nodes: project.nodes.map((node) => ids.has(node.id) && node.metadata?.status === "loading" ? {
             ...node, metadata: {
-                ...node.metadata, status: "idle", generationStartedAt: undefined, errorDetails: undefined,
-                images: node.metadata.images?.map((image) => image.status === "loading" ? { ...image, status: "error", errorDetails: reason } : image),
+                ...node.metadata, status: "idle", generationStartedAt: undefined, generationStage: undefined, errorDetails: undefined,
+                images: node.metadata.images?.map((image) => image.status === "loading" ? { ...image, status: "error", generationStage: undefined, errorDetails: reason } : image),
             },
         } : node) };
     });

@@ -152,6 +152,16 @@ export async function resolveImageUrl(storageKey?: string, fallback = "") {
     return url;
 }
 
+/** Rebuild an object URL from IndexedDB when an in-memory blob/preview URL fails to load or decode. */
+export async function recoverImageUrl(storageKey?: string): Promise<string | undefined> {
+    if (!storageKey) return undefined;
+    const blob = await store.getItem<Blob>(storageKey).catch(() => null);
+    if (!blob) return undefined;
+    const nextUrl = URL.createObjectURL(blob);
+    objectUrls.set(storageKey, nextUrl);
+    return nextUrl;
+}
+
 export async function getImageBlob(storageKey: string) {
     return store.getItem<Blob>(storageKey);
 }

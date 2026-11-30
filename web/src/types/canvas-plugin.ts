@@ -2,19 +2,19 @@ import type { ComponentType, ReactNode } from "react";
 
 import type { CanvasAgentOp } from "@/lib/canvas/canvas-agent-ops";
 import type { CanvasTheme } from "@/lib/canvas-theme";
-import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
+import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata, GenerationStage } from "@/types/canvas";
 import type { CanvasResourceKind } from "@/lib/canvas/canvas-resource-references";
 
 // Resource emitted when a plugin node is consumed as an upstream input.
 export type CanvasNodeResource = { kind: CanvasResourceKind; text?: string; url?: string };
 
 // AI generation capabilities injected by the host, reusing its model and credential configuration.
-export type GenerateOptions = { signal?: AbortSignal; references?: string[]; model?: string };
+export type GenerateOptions = { signal?: AbortSignal; references?: string[]; model?: string; onStageChange?: (stage: GenerationStage) => void };
 export type GenerateImageOptions = GenerateOptions & { count?: number; size?: string; resolution?: string; quality?: string; waitForCompletion?: boolean; onModelResult?: () => void };
 export type GenerateImageResult = { images: string[] };
 export type GenerateVideoOptions = GenerateOptions & { size?: string; seconds?: string };
 export type GenerateVideoResult = { url: string; mimeType: string; width?: number; height?: number; durationMs?: number };
-export type GenerateTextOptions = { references?: string[]; signal?: AbortSignal; model?: string; system?: string; onDelta?: (text: string) => void };
+export type GenerateTextOptions = { references?: string[]; signal?: AbortSignal; model?: string; system?: string; onDelta?: (text: string) => void; onStageChange?: (stage: GenerationStage) => void };
 export type GenerateTextResult = { text: string };
 export type PluginModelCapability = "image" | "video" | "text" | "audio";
 export type ModelOption = { value: string; label: string };

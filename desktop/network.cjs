@@ -1,4 +1,105 @@
-const { Readable } = require('node:stream');
+const { PassThrough, Readable } = require('node:stream');
+
+const NON_BYTE_STRING_RE = /[^\x00-\xff]/;
+const CONTROL_CHAR_RE = /[\r\n\0]+/g;
+
+function sanitizeHeaderValue(value) {
+  const cleaned = String(value ?? '').replace(CONTROL_CHAR_RE, ' ');
+  if (!NON_BYTE_STRING_RE.test(cleaned)) return cleaned;
+  return cleaned.replace(/[^\x00-\xff]/g, (ch) => encodeURIComponent(ch));
+}
+
+function createElectronNetFetch(netModule) {
+  return (url, options = {}) => new Promise((resolve, reject) => {
+    let req;
+    try {
+      req = netModule.request({
+        method: options.method || 'GET',
+        url,
+        redirect: options.redirect || 'follow',
+        credentials: options.credentials || 'omit',
+        useSessionCookies: false,
+      });
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    let settled = false;
+    const finishError = (err) => {
+      if (settled) return;
+      settled = true;
+      options.signal?.removeEventListener('abort', onAbort);
+      reject(err);
+    };
+    const onAbort = () => {
+      try { req.abort(); } catch {}
+      finishError(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    };
+    if (options.signal?.aborted) return onAbort();
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    try {
+      for (const [k, v] of Object.entries(options.headers || {})) {
+        if (v === undefined || v === null) continue;
+        const val = Array.isArray(v) ? v.map(sanitizeHeaderValue).join(', ') : sanitizeHeaderValue(v);
+        req.setHeader(k, val);
+      }
+    } catch (error) {
+      try { req.abort(); } catch {}
+      return finishError(error);
+    }
+
+    req.on('response', (response) => {
+      if (settled) {
+        try { response.destroy?.(); } catch {}
+        return;
+      }
+      settled = true;
+      const headerEntries = [];
+      for (const [key, value] of Object.entries(response.headers || {})) {
+        if (value === undefined) continue;
+        const lower = key.toLowerCase();
+        if (Array.isArray(value)) {
+          for (const item of value) headerEntries.push([lower, String(item)]);
+        } else {
+          headerEntries.push([lower, String(value)]);
+        }
+      }
+      const stream = new PassThrough();
+      let ended = false;
+      response.on('data', (chunk) => { if (!stream.destroyed) stream.write(chunk); });
+      response.on('end', () => {
+        ended = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        if (!stream.destroyed) stream.end();
+      });
+      response.on('aborted', () => {
+        ended = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        if (!stream.destroyed) stream.destroy(new Error('Response aborted'));
+      });
+      response.on('error', (err) => {
+        ended = true;
+        options.signal?.removeEventListener('abort', onAbort);
+        if (!stream.destroyed) stream.destroy(err);
+      });
+      stream.on('close', () => {
+        options.signal?.removeEventListener('abort', onAbort);
+        if (!ended) { try { req.abort(); } catch {} }
+      });
+      resolve({
+        status: response.statusCode || 200,
+        headers: headerEntries,
+        nodeBody: stream,
+      });
+    });
+
+    req.on('error', (err) => finishError(err));
+    req.on('abort', () => finishError(Object.assign(new Error('Aborted'), { name: 'AbortError' })));
+    if (options.body && options.body.length) req.write(options.body);
+    req.end();
+  });
+}
 
 // Same-origin, per-launch capability. Never log URLs, bodies or credentials.
 function createNetworkProxy({ origin, token, fetch: nativeFetch, version }) {
@@ -32,7 +133,13 @@ function createNetworkProxy({ origin, token, fetch: nativeFetch, version }) {
       const headers = {};
       const excluded = new Set([...hop, ...(String(req.headers.connection || '').toLowerCase().split(',').map(v => v.trim()))]);
       for (const [key, value] of Object.entries(req.headers)) {
-        if (!excluded.has(key) && !['origin', 'referer', 'cookie', 'accept-encoding'].includes(key) && !key.startsWith('sec-') && value !== undefined) headers[key] = value;
+        if (!excluded.has(key) && !['origin', 'referer', 'cookie', 'accept-encoding'].includes(key) && !key.startsWith('sec-') && value !== undefined) {
+          const text = Array.isArray(value) ? value.join(', ') : String(value);
+          if ((key === 'authorization' || key === 'x-api-key' || key === 'x-goog-api-key') && NON_BYTE_STRING_RE.test(text)) {
+            return fail(res, 400, '请求鉴权头（API Key）包含中文或非法字符，请检查并重新填写', 'INVALID_HEADER');
+          }
+          headers[key] = sanitizeHeaderValue(text);
+        }
       }
       let body;
       if (!['GET', 'HEAD'].includes(req.method)) { const chunks = []; for await (const chunk of req) chunks.push(chunk); body = Buffer.concat(chunks); }
@@ -47,15 +154,27 @@ function createNetworkProxy({ origin, token, fetch: nativeFetch, version }) {
           if (attempt > 0 || !connectOnly || controller.signal.aborted) throw error;
         }
       }
-      if (res.destroyed) { await response.body?.cancel(); return; }
+      if (res.destroyed) {
+        if (response.nodeBody) response.nodeBody.destroy();
+        else await response.body?.cancel();
+        return;
+      }
       const output = {};
       for (const [key, value] of response.headers) {
-        if (!hop.has(key) && !['content-encoding', 'set-cookie'].includes(key) && !key.startsWith('access-control-')) output[key] = value;
+        const lower = String(key).toLowerCase();
+        if (!hop.has(lower) && !['content-encoding', 'set-cookie'].includes(lower) && !lower.startsWith('access-control-')) {
+          const safe = sanitizeHeaderValue(value);
+          if (output[lower] !== undefined) output[lower] = Array.isArray(output[lower]) ? [...output[lower], safe] : [output[lower], safe];
+          else output[lower] = safe;
+        }
       }
       // Keep HTTP errors and SSE chunks intact; never retry a possibly paid request.
       res.writeHead(response.status, output);
-      if (!response.body || req.method === 'HEAD') return res.end();
-      const stream = Readable.fromWeb(response.body);
+      if ((!response.nodeBody && !response.body) || req.method === 'HEAD') {
+        if (response.nodeBody) response.nodeBody.destroy();
+        return res.end();
+      }
+      const stream = response.nodeBody || Readable.fromWeb(response.body);
       res.once('close', () => stream.destroy());
       stream.once('error', () => { if (!res.destroyed) res.destroy(); });
       stream.pipe(res);
@@ -73,4 +192,4 @@ function createNetworkProxy({ origin, token, fetch: nativeFetch, version }) {
     return true;
   } };
 }
-module.exports = { createNetworkProxy };
+module.exports = { createNetworkProxy, createElectronNetFetch, sanitizeHeaderValue };

@@ -169,9 +169,10 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[], isRunning?: 
                           ...node.metadata,
                           status: "error" as const,
                           generationStartedAt: undefined,
+                          generationStage: undefined,
                           errorDetails: i18n.t("canvas.generation.interrupted"),
-                          images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, errorDetails: i18n.t("canvas.generation.interrupted") } : image)),
-                          texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, errorDetails: i18n.t("canvas.generation.interrupted") } : text)),
+                          images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, generationStage: undefined, errorDetails: i18n.t("canvas.generation.interrupted") } : image)),
+                          texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, generationStage: undefined, errorDetails: i18n.t("canvas.generation.interrupted") } : text)),
                       },
                   }
             : node,

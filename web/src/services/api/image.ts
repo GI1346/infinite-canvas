@@ -9,6 +9,7 @@ import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
 import { imageSizePresets, inferMediaScale } from "@/lib/media-size";
+import type { GenerationStage } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
 
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
@@ -103,7 +104,7 @@ type GeminiPayload = {
     promptFeedback?: { blockReason?: string };
 };
 type GeminiStreamState = { buffer: string; text: string; toolCalls: ResponseToolCall[]; error?: string };
-type RequestOptions = { signal?: AbortSignal; waitForCompletion?: boolean; agent?: boolean; imageCompression?: import("@/lib/canvas/reference-image-compression").ReferenceImageCompressionSettings };
+type RequestOptions = { signal?: AbortSignal; waitForCompletion?: boolean; agent?: boolean; imageCompression?: import("@/lib/canvas/reference-image-compression").ReferenceImageCompressionSettings; onStageChange?: (stage: GenerationStage) => void };
 
 
 const DEFAULT_IMAGE_SHORT_SIDE = 1024;
@@ -734,10 +735,12 @@ async function requestGeminiImages(config: AiConfig, prompt: string, references:
 }
 
 async function requestGeminiImagesOnce(config: AiConfig, prompt: string, references: ReferenceImage[], options?: RequestOptions) {
+    options?.onStageChange?.("submitting");
     const parts: GeminiPart[] = [{ text: prompt }];
     for (const image of references) {
         parts.push(toGeminiImagePart(await imageToDataUrl(image)));
     }
+    options?.onStageChange?.("generating");
     const response = await axios.post<GeminiPayload>(
         geminiApiUrl(config, "generateContent"),
         {
@@ -746,6 +749,7 @@ async function requestGeminiImagesOnce(config: AiConfig, prompt: string, referen
         },
         { headers: geminiHeaders(config), signal: options?.signal, timeout: 0 },
     );
+    options?.onStageChange?.("fetching");
     return parseGeminiImagePayload(response.data);
 }
 
@@ -782,6 +786,7 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
     const requestSize = resolveRequestSize(config.size);
     const background = normalizeBackground(config.background);
     try {
+        options?.onStageChange?.("submitting");
         const response = await axios.post<ImageApiResponse>(
             aiApiUrl(requestConfig, "/images/generations"),
             {
@@ -799,8 +804,10 @@ export async function requestGeneration(config: AiConfig, prompt: string, option
                 headers: aiHeaders(requestConfig, "application/json"),
                 signal: options?.signal,
                 timeout: 0,
+                onUploadProgress: () => options?.onStageChange?.("generating"),
             },
         );
+        options?.onStageChange?.("fetching");
         const images = await parseImagePayload(response.data);
         return images;
     } catch (error) {
@@ -848,12 +855,14 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
     if (background) {
         formData.set("background", background);
     }
+    options?.onStageChange?.("submitting");
     const files = await Promise.all(references.map(async (image) => dataUrlToFile({ ...image, dataUrl: await imageToDataUrl(image) })));
     const imageField = files.length > 1 ? "image[]" : "image";
     files.forEach((file) => formData.append(imageField, file));
 
     try {
-        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, timeout: 0 });
+        const response = await axios.post<ImageApiResponse>(aiApiUrl(requestConfig, "/images/edits"), formData, { headers: aiHeaders(requestConfig), signal: options?.signal, timeout: 0, onUploadProgress: (progressEvent) => { if (!progressEvent.total || progressEvent.loaded >= progressEvent.total) options?.onStageChange?.("generating"); } });
+        options?.onStageChange?.("fetching");
         const images = await parseImagePayload(response.data);
         return images;
     } catch (error) {
@@ -867,20 +876,29 @@ export async function requestImageQuestion(config: AiConfig, messages: AiTextMes
         throw new Error("当前中转站协议仅支持媒体生成，不支持文本对话");
     }
     try {
+        options?.onStageChange?.("submitting");
+        let receivedDelta = false;
+        const wrappedDelta = (text: string) => {
+            if (!receivedDelta) {
+                receivedDelta = true;
+                options?.onStageChange?.("fetching");
+            }
+            onDelta(text);
+        };
         if (requestConfig.apiFormat === "gemini") {
             // Agent 要结构化决策文本：Gemini 用 responseMimeType 约束 JSON，与 OpenAI 侧的 JSON 模式对齐。
             const geminiBody = toGeminiBody(requestConfig, messages, options?.agent ? { generationConfig: { responseMimeType: "application/json" } } : undefined);
-            const answer = (await requestGeminiStreamingResponse(requestConfig, geminiBody, onDelta, options)).content;
+            const answer = (await requestGeminiStreamingResponse(requestConfig, geminiBody, wrappedDelta, options)).content;
             if (!answer.trim()) throw new Error(apiText("noContent"));
             return answer;
         }
         // Agent 要的是结构化决策文本，统一走 /chat/completions，不依赖中转站是否实现 /responses。
-        if (options?.agent) return await requestChatCompletion(requestConfig, messages, onDelta, options, true);
+        if (options?.agent) return await requestChatCompletion(requestConfig, messages, wrappedDelta, options, true);
         const answer = (await requestStreamingResponse(requestConfig, {
             model: requestConfig.model,
             input: toResponseInput(withSystemMessage(requestConfig, messages)),
             ...(requestConfig.reasoningEffort === "auto" ? {} : { reasoning: { effort: requestConfig.reasoningEffort } }),
-        }, onDelta, options)).content;
+        }, wrappedDelta, options)).content;
         if (!answer.trim()) throw new Error(apiText("noContent"));
         return answer;
     } catch (error) {

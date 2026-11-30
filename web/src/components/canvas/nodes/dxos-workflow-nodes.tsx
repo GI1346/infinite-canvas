@@ -13,6 +13,7 @@ import { stopWorkflowControlDrag } from "@/components/canvas/workflow-node-inter
 import { TABLE_TYPE, CONCURRENT_TYPE, channelsFor, channelItems, inputTextAt, emptyTable, readTable, tableRowCount, tableInputColumn, generationRows, selectedGenerationRows, deleteTableRow, cellImageItems, type DxCellImages, type DxCellImageItem, type DxTable, type DxInputItem } from "@/lib/canvas/dxos-table";
 import { computeMediaSize, inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
 import { workflowDisplayMetadata } from "@/lib/canvas/workflow-display-size";
+import { formatCompactGenerationStageLabel } from "@/lib/generation-timer";
 import { resolveModelForCapability, useEffectiveConfig } from "@/stores/use-config-store";
 import { generationTaskKey, useGenerationRunnerStore } from "@/stores/canvas/use-generation-runner-store";
 import { ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews, uploadImage, resolveImageUrl } from "@/services/image-storage";
@@ -297,7 +298,7 @@ function ConcurrentContent({ ctx }: { ctx: CanvasNodeContext }) {
         } catch (reason) { if (mounted.current && controller.current === abort && !abort.signal.aborted) setError(reason instanceof Error ? reason.message : String(reason)); }
         finally { if (controller.current === abort) { controller.current = null; if (mounted.current) setRunning(false); } }
     };
-    return <div className="flex h-full min-h-0 flex-col overflow-hidden text-xs" style={{ background: theme.node.panel, color: theme.node.text }} onMouseDown={stopWorkflowControlDrag} onPointerDown={stop} onKeyDown={stop}>
+    return <div className="flex h-full min-h-0 w-full min-w-0 flex-col overflow-hidden text-xs" style={{ background: theme.node.panel, color: theme.node.text }} onMouseDown={stopWorkflowControlDrag} onPointerDown={stop} onKeyDown={stop}>
         <div className="h-[2px] w-full shrink-0" style={{ background: softBorder }}>
             <div className="h-full transition-all duration-300" style={{ width: `${running ? Math.max(15, progressPercent) : progressPercent}%`, background: theme.accent.base }} />
         </div>
@@ -372,7 +373,7 @@ function ConcurrentContent({ ctx }: { ctx: CanvasNodeContext }) {
                             <b className="font-mono text-[11px]">#{row.rowNumber}</b>
                             {rowImages.length > 0 && <span className="text-[10px]" style={{ color: theme.node.muted }}>{rowImages.length} 图</span>}
                         </div>
-                        {status && <span title={task?.error} className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium" style={{ background: status.bg, color: status.color }}><span className={`size-1.5 shrink-0 rounded-full ${isRunningRow ? "animate-pulse" : ""}`} style={{ background: status.dot }} />{status.label}</span>}
+                        {status && <span title={task?.error} className="inline-flex shrink-0 items-center gap-1 rounded-full px-1.5 py-0.5 text-[10px] font-medium" style={{ background: status.bg, color: status.color }}><span className={`size-1.5 shrink-0 rounded-full ${isRunningRow ? "animate-pulse" : ""}`} style={{ background: status.dot }} />{isRunningRow ? formatCompactGenerationStageLabel(task?.stage) : status.label}</span>}
                     </div>
                     <div className="flex items-start gap-2">
                         {rowImages.length > 0 && <div data-node-scroll className="flex max-w-32 shrink-0 gap-1 overflow-x-auto overscroll-contain">

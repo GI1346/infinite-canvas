@@ -10,6 +10,7 @@ import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { buildCanvasResourceReferences, getGroupResourceNodes, orderReferenceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { VIDEO_QUICK_CAMERA_CHIPS } from "@/lib/canvas/video-presets";
 import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, resolveEffectiveVideoMode, videoDurationRangeForModel, videoDurationStopsForRange, videoRatioOptions, videoResolutionStopsForModel, type VideoExplicitMode } from "@/lib/media-size";
+import { fetchAutoDLWorkflowSpec, type AutoDLWorkflowSpec } from "@/services/api/relay-adapters";
 import { boolConfig, decodeChannelModel, modelOptionName, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -77,16 +78,45 @@ export function CanvasVideoNodePanel({
     }, [node.id]);
 
     const selectedVideoMode = normalizeVideoModeValue(config.videoMode);
-    const channelApiFormatFor = (modelValue: string | undefined) => {
+    const [dynamicAutoDLSpec, setDynamicAutoDLSpec] = useState<AutoDLWorkflowSpec | null>(null);
+    const channelFor = (modelValue: string | undefined) => {
         const decoded = decodeChannelModel(modelValue || "");
-        return decoded ? globalConfig.channels.find((item) => item.id === decoded.channelId)?.apiFormat : undefined;
+        return decoded ? globalConfig.channels.find((item) => item.id === decoded.channelId) : undefined;
     };
+    const channelApiFormatFor = (modelValue: string | undefined) => channelFor(modelValue)?.apiFormat;
+    const activeChannel = useMemo(() => channelFor(config.model), [config.model, globalConfig.channels]);
+    const activeRawModel = modelOptionName(config.model || "");
+    useEffect(() => {
+        if (activeChannel?.apiFormat !== "autodl" || !activeChannel.apiKey.trim() || !activeRawModel) {
+            setDynamicAutoDLSpec(null);
+            return;
+        }
+        const controller = new AbortController();
+        void fetchAutoDLWorkflowSpec(activeChannel, activeRawModel, controller.signal)
+            .then((spec) => {
+                if (!controller.signal.aborted) setDynamicAutoDLSpec(spec);
+            })
+            .catch(() => {
+                if (!controller.signal.aborted) setDynamicAutoDLSpec(null);
+            });
+        return () => controller.abort();
+    }, [activeChannel?.id, activeChannel?.baseUrl, activeChannel?.apiKey, activeChannel?.apiFormat, activeRawModel]);
     const resolutionStopsFor = (modelValue: string | undefined) =>
         videoResolutionStopsForModel(modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
     const durationRangeFor = (modelValue: string | undefined) =>
         videoDurationRangeForModel(modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
-    const resolutionStops = useMemo(() => resolutionStopsFor(config.model), [config.model, globalConfig.channels]);
-    const durationRange = useMemo(() => durationRangeFor(config.model), [config.model, globalConfig.channels]);
+    const resolutionStops = useMemo(() => {
+        if (activeChannel?.apiFormat === "autodl" && dynamicAutoDLSpec?.resolutionTiers?.length) {
+            return dynamicAutoDLSpec.resolutionTiers.map((value) => ({ value, label: formatVideoResolutionLabel(value) }));
+        }
+        return resolutionStopsFor(config.model);
+    }, [activeChannel?.apiFormat, dynamicAutoDLSpec, config.model, globalConfig.channels]);
+    const durationRange = useMemo(() => {
+        if (activeChannel?.apiFormat === "autodl" && dynamicAutoDLSpec?.durationRange) {
+            return dynamicAutoDLSpec.durationRange;
+        }
+        return durationRangeFor(config.model);
+    }, [activeChannel?.apiFormat, dynamicAutoDLSpec, config.model, globalConfig.channels]);
     const durationStops = useMemo(() => videoDurationStopsForRange(durationRange), [durationRange]);
     const resolution = clampVideoResolutionToStops(config.vquality, resolutionStops);
     const ratio = inferVideoRatio(node.metadata?.size || "16:9");

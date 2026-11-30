@@ -1,7 +1,7 @@
 const { app, BrowserWindow, dialog, shell, ipcMain, session, net, clipboard, nativeImage, nativeTheme } = require('electron');
 const http = require('node:http');
 const { pipeline } = require('node:stream/promises');
-const { createNetworkProxy } = require('./network.cjs');
+const { createNetworkProxy, createElectronNetFetch } = require('./network.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -120,9 +120,19 @@ else {
     app.exit(1);
   }
   app.on('second-instance', () => { const win = BrowserWindow.getAllWindows()[0]; if (win) { if (win.isMinimized()) win.restore(); win.focus(); } });
+  const logMainError = (kind, error) => {
+    try {
+      const logDir = path.join(dataDirectory, 'Logs');
+      fs.mkdirSync(logDir, { recursive: true });
+      const entry = `[${new Date().toISOString()}] ${kind}: ${error instanceof Error ? error.stack || error.message : String(error)}\n`;
+      fs.appendFileSync(path.join(logDir, 'main-errors.log'), entry, 'utf8');
+    } catch {}
+  };
+  process.on('uncaughtException', (error) => { logMainError('uncaughtException', error); });
+  process.on('unhandledRejection', (reason) => { logMainError('unhandledRejection', reason); });
   app.whenReady().then(async () => {
     if (!storageReady) return;
-    const network = createNetworkProxy({ origin, token: crypto.randomBytes(24).toString('hex'), fetch: (url, options) => net.fetch(url, options), version: app.getVersion() });
+    const network = createNetworkProxy({ origin, token: crypto.randomBytes(24).toString('hex'), fetch: createElectronNetFetch(net), version: app.getVersion() });
     // Stable loopback origin preserves IndexedDB/localforage across restarts and upgrades.
     server = http.createServer((req, res) => {
       if (network.handle(req, res)) return;

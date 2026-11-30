@@ -12,11 +12,11 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { NODE_PANEL_CONTENT_WIDTH, NODE_PANEL_WIDTH } from "@/lib/canvas/canvas-node-size";
 import { clampVideoResolutionToStops, clampVideoSecondsToRange, formatVideoResolutionLabel, inferMediaRatio, inferVideoRatio, videoDurationRangeForModel, videoResolutionStopsForModel } from "@/lib/media-size";
 import { formatBytes } from "@/lib/image-utils";
-import { formatGenerationDuration } from "@/lib/generation-timer";
+import { formatGenerationDuration, formatGenerationStageLabel } from "@/lib/generation-timer";
 import { LiveGenerationTimer } from "@/components/image-generation-pending";
 import { canvasTitleWithoutExtension } from "@/lib/canvas/canvas-download-name";
 import { pickImageSource } from "@/lib/image-thumbnail";
-import { previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
+import { previewUrlFor, recoverImageUrl, subscribeImagePreviews } from "@/services/image-storage";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { CANVAS_NODE_FONT_SIZE } from "@/constant/canvas";
 import { consumeNodeCreated, emitNodeBurst } from "@/lib/canvas/canvas-node-creation";
@@ -25,7 +25,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { decodeChannelModel, modelOptionName, useConfigStore } from "@/stores/use-config-store";
 import { useAssetStore, type TextAsset } from "@/stores/use-asset-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type Position } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type GenerationStage, type Position } from "@/types/canvas";
 import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
@@ -485,7 +485,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                     )}
                     </>
                 )}
-                {generationDuration && <span data-generation-duration title={`本次生图耗时 ${generationDuration}`} className="bf-spring-pop inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={{ color: theme.toolbar.activeText, background: theme.accent.soft, borderColor: theme.accent.soft }}><Clock3 size={10} className="shrink-0" />{generationDuration}</span>}
+                {generationDuration && <span data-generation-duration title={data.type === CanvasNodeType.Video ? `本次视频生成耗时 ${generationDuration}` : data.type === CanvasNodeType.Image ? `本次生图耗时 ${generationDuration}` : `本次生成耗时 ${generationDuration}`} className="bf-spring-pop inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={{ color: theme.toolbar.activeText, background: theme.accent.soft, borderColor: theme.accent.soft }}><Clock3 size={10} className="shrink-0" />{generationDuration}</span>}
             </div>}
 
             <div
@@ -621,7 +621,7 @@ function NodeContent(props: NodeContentRendererProps) {
     if (props.node.type === CanvasNodeType.Text && (Boolean(props.node.metadata?.content) || (props.node.metadata?.texts?.length && (props.node.metadata.status !== "error" || props.node.metadata.texts.some((text) => text.content))))) return <TextContent {...props} />;
     const workflowDefinition = (props.node.type.startsWith("dxos:") || props.node.type === LOCAL_FUSION_NODE_TYPE || props.node.type === CHARACTER_RECIPE_NODE_TYPE) ? getNodeDefinition(props.node.type) : undefined;
     if (workflowDefinition?.Content && props.pluginContext) { const Content = workflowDefinition.Content; return <Content ctx={props.pluginContext} />; }
-    if (props.node.metadata?.status === "loading") return <LoadingContent theme={props.theme} startedAt={props.node.metadata.generationStartedAt} showTimer={props.node.type === CanvasNodeType.Image || props.node.metadata.generationStartedAt !== undefined} />;
+    if (props.node.metadata?.status === "loading") return <LoadingContent theme={props.theme} stage={props.node.metadata.generationStage} startedAt={props.node.metadata.generationStartedAt} showTimer />;
     if (props.node.metadata?.status === "error") return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />;
 
     const Renderer = nodeContentRenderers[props.node.type as CanvasNodeType];
@@ -650,12 +650,16 @@ function GroupNodeContent(_props: NodeContentRendererProps) {
     return <div className="pointer-events-none h-full w-full" />;
 }
 
-function LoadingContent({ theme, startedAt, showTimer }: Pick<NodeContentRendererProps, "theme"> & { startedAt?: number; showTimer: boolean }) {
+function LoadingContent({ theme, stage, startedAt, showTimer }: Pick<NodeContentRendererProps, "theme"> & { stage?: GenerationStage; startedAt?: number; showTimer: boolean }) {
     const { t } = useTranslation();
+    const stageText = formatGenerationStageLabel(stage);
     return (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-3" style={{ color: theme.node.activeStroke }}>
-            <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
-            <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span>
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-4 text-center" style={{ color: theme.node.activeStroke }}>
+            <div className="grid size-11 place-items-center rounded-2xl border" style={{ background: theme.glass.inset, borderColor: theme.node.stroke }}>
+                <div className="size-5 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
+            </div>
+            <span className="text-xs font-semibold tracking-wide" style={{ color: theme.node.text }}>{t("canvas.node.generating")}</span>
+            <span data-generation-stage className="max-w-full break-words text-[11px] leading-snug" style={{ color: theme.node.muted }}>{stageText}</span>
             {showTimer && <LiveGenerationTimer startedAt={startedAt} />}
         </div>
     );
@@ -794,15 +798,27 @@ function TextContent({ node, theme, isEditingContent, showPanel, textareaRef, me
                         {content}
                     </div>
                 ) : primaryText ? (
-                    <TextSlotStatus text={primaryText} />
+                    <TextSlotStatus text={primaryText} fallbackStage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} />
                 ) : (
                     <div className="min-h-0 flex-1 px-2.5 pb-2.5 font-sans" style={{ ...textStyle, color: theme.node.placeholder }}>
                         {t("canvas.node.editText")}
                     </div>
                 )}
-                <div className="flex shrink-0 items-center justify-between border-t px-2.5 py-1.5" style={{ borderColor: theme.glass.insetBorder, color: theme.node.muted, fontSize: 10 }}>
-                    <span>提示词 · 文本</span>
-                    <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono tabular-nums dark:bg-white/[0.07]">{content.length.toLocaleString()} 字符</span>
+                <div className="flex shrink-0 items-center justify-between gap-2 border-t px-2.5 py-1.5" style={{ borderColor: theme.glass.insetBorder, color: theme.node.muted, fontSize: 10 }}>
+                    {node.metadata?.status === "loading" ? (
+                        <>
+                            <span data-generation-stage className="inline-flex min-w-0 items-center gap-1.5 truncate font-medium" style={{ color: theme.accent.base }}>
+                                <span aria-hidden="true" className="size-1.5 shrink-0 animate-pulse rounded-full bg-current" />
+                                <span className="truncate">{formatGenerationStageLabel(node.metadata.generationStage)}</span>
+                            </span>
+                            <LiveGenerationTimer startedAt={node.metadata.generationStartedAt} />
+                        </>
+                    ) : (
+                        <>
+                            <span>提示词 · 文本</span>
+                            <span className="rounded-md bg-black/[0.05] px-1.5 py-0.5 font-mono tabular-nums dark:bg-white/[0.07]">{content.length.toLocaleString()} 字符</span>
+                        </>
+                    )}
                 </div>
             </div>
             {isBatchRoot ? (
@@ -868,21 +884,33 @@ function ExpandedTextCard({ node, text, index, onSetPrimary }: { node: CanvasNod
                     </button>
                 </>
             ) : (
-                <TextSlotStatus text={text} />
+                <TextSlotStatus text={text} fallbackStage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} />
             )}
         </div>
     );
 }
 
-function TextSlotStatus({ text }: { text: CanvasNodeText }) {
+function TextSlotStatus({ text, fallbackStage, startedAt }: { text: CanvasNodeText; fallbackStage?: GenerationStage; startedAt?: number }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const failed = text.status === "error";
     const loading = text.status === "loading";
     return (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: theme.node.fill, color: failed ? theme.node.text : theme.node.activeStroke }}>
-            {failed ? <span className="text-xs leading-5">{text.errorDetails || t("canvas.node.failed")}</span> : loading ? <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} /> : <span className="text-xs">{t("apiErrors.noContent")}</span>}
-            {loading ? <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span> : null}
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-5 text-center" style={{ background: theme.node.fill, color: failed ? theme.node.text : theme.node.activeStroke }}>
+            {failed ? (
+                <span className="text-xs leading-5">{text.errorDetails || t("canvas.node.failed")}</span>
+            ) : loading ? (
+                <>
+                    <div className="grid size-11 place-items-center rounded-2xl border" style={{ background: theme.glass.inset, borderColor: theme.node.stroke }}>
+                        <div className="size-5 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
+                    </div>
+                    <span className="text-xs font-semibold tracking-wide" style={{ color: theme.node.text }}>{t("canvas.node.generating")}</span>
+                    <span data-generation-stage className="max-w-full break-words text-[11px] leading-snug" style={{ color: theme.node.muted }}>{formatGenerationStageLabel(text.generationStage ?? fallbackStage)}</span>
+                    <LiveGenerationTimer startedAt={startedAt} />
+                </>
+            ) : (
+                <span className="text-xs">{t("apiErrors.noContent")}</span>
+            )}
         </div>
     );
 }
@@ -927,19 +955,27 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
         const isLoading = meta.status === "loading";
         return (
             <div
-                className="relative flex h-full w-full flex-col items-center justify-center gap-2 overflow-hidden"
+                className="relative flex h-full w-full flex-col items-center justify-center gap-2.5 overflow-hidden px-4 text-center"
                 style={{ background: theme === canvasThemes.light ? "#ffffff" : "#1b1d21", color: theme.node.placeholder }}
             >
-                {isLoading && <div className="absolute inset-x-0 top-0 h-[2px] animate-pulse" style={{ background: theme.accent.base }} />}
-                <Video
-                    className={`size-5 transition-transform duration-200 ${isLoading ? "animate-pulse" : "group-data-[selected=true]/node:scale-110"}`}
-                    strokeWidth={1.6}
-                    style={{ color: isLoading ? theme.accent.base : undefined, opacity: isLoading ? 0.9 : 0.42 }}
-                />
-                {isLoading && (
-                    <span className="text-[11px] font-medium" style={{ color: theme.node.muted }}>
-                        正在生成视频…
-                    </span>
+                {isLoading ? (
+                    <>
+                        <div className="absolute inset-x-0 top-0 h-[2px] animate-pulse" style={{ background: theme.accent.base }} />
+                        <div className="grid size-11 place-items-center rounded-2xl border" style={{ background: theme.glass.inset, borderColor: theme.node.stroke }}>
+                            <div className="size-5 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.accent.base }} />
+                        </div>
+                        <span className="text-xs font-semibold tracking-wide" style={{ color: theme.node.text }}>视频生成中</span>
+                        <span data-generation-stage className="max-w-full break-words text-[11px] leading-snug" style={{ color: theme.node.muted }}>
+                            {formatGenerationStageLabel(meta.generationStage)}
+                        </span>
+                        <LiveGenerationTimer startedAt={meta.generationStartedAt} />
+                    </>
+                ) : (
+                    <Video
+                        className="size-5 transition-transform duration-200 group-data-[selected=true]/node:scale-110"
+                        strokeWidth={1.6}
+                        style={{ opacity: 0.42 }}
+                    />
                 )}
             </div>
         );
@@ -967,18 +1003,44 @@ function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
     );
 }
 
-// Keep the current pixels until the requested preview/original is decoded; stale requests never win.
-function DecodedCanvasImage({ src, ...props }: React.ImgHTMLAttributes<HTMLImageElement>) {
-    const [ready, setReady] = useState(src);
+// Keep the current pixels until the requested preview/original is decoded; fall back or recover from IndexedDB on load/decode failure.
+function DecodedCanvasImage({ src, fallbackSrc, storageKey, ...props }: React.ImgHTMLAttributes<HTMLImageElement> & { fallbackSrc?: string; storageKey?: string }) {
+    const [ready, setReady] = useState(src || fallbackSrc);
+    const recoveredRef = useRef(false);
     useEffect(() => {
+        recoveredRef.current = false;
         if (!src || src === ready) return;
         let active = true;
         const image = new Image();
         image.src = src;
-        image.decode().then(() => { if (active) setReady(src); }).catch(() => undefined);
-        return () => { active = false; };
-    }, [src, ready]);
-    return <img {...props} src={ready} decoding="async" />;
+        image.decode()
+            .then(() => {
+                if (active) setReady(src);
+            })
+            .catch(() => {
+                if (!active) return;
+                if (fallbackSrc && fallbackSrc !== src) setReady(fallbackSrc);
+                else setReady(src);
+            });
+        return () => {
+            active = false;
+        };
+    }, [src, fallbackSrc, ready]);
+
+    const handleError = () => {
+        if (fallbackSrc && ready !== fallbackSrc) {
+            setReady(fallbackSrc);
+            return;
+        }
+        if (storageKey && !recoveredRef.current) {
+            recoveredRef.current = true;
+            void recoverImageUrl(storageKey).then((rebuilt) => {
+                if (rebuilt) setReady(rebuilt);
+            });
+        }
+    };
+
+    return <img {...props} src={ready || fallbackSrc || src} decoding="async" onError={handleError} />;
 }
 
 function ImageContent({
@@ -1039,6 +1101,8 @@ function ImageContent({
                     <DecodedCanvasImage
                         key={primaryContent}
                         src={primarySource}
+                        fallbackSrc={primaryContent}
+                        storageKey={primaryKey}
                         alt={node.title}
                         draggable={false}
                         style={{ filter: node.metadata?.previewFilter || undefined }}
@@ -1046,9 +1110,14 @@ function ImageContent({
                         className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
                     />
                 ) : (
-                    <ImageSlotStatus image={primaryImage} startedAt={node.metadata?.generationStartedAt} />
+                    <ImageSlotStatus image={primaryImage} fallbackStage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} />
                 )}
-                {primaryContent && node.metadata?.status === "loading" && node.metadata.generationStartedAt !== undefined && <div className="pointer-events-none absolute inset-0 grid place-items-center"><LiveGenerationTimer startedAt={node.metadata.generationStartedAt} /></div>}
+                {primaryContent && node.metadata?.status === "loading" && (
+                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/35 px-3 text-center backdrop-blur-[1px]">
+                        <span data-generation-stage className="rounded-full bg-black/70 px-2.5 py-0.5 text-[11px] font-medium text-white shadow-sm">{formatGenerationStageLabel(node.metadata.generationStage)}</span>
+                        <LiveGenerationTimer startedAt={node.metadata.generationStartedAt} />
+                    </div>
+                )}
                 {node.metadata?.previewFilter ? <span className="canvas-preview-badge">效果预览</span> : null}
             </div>
             {primaryImage?.status === "error" ? <BatchImageFailureActions placement="left" onRetry={() => onRetryBatchImage?.(primaryImage.id)} onDelete={() => onDeleteBatchImage?.(primaryImage.id)} /> : null}
@@ -1129,7 +1198,7 @@ function ExpandedImageCard({ node, image, index, scale, onView, onSetPrimary, on
                 onView();
             }}
         >
-            {image.content ? <DecodedCanvasImage key={image.content} src={source} alt={node.title} draggable={false} className="pointer-events-none h-full w-full select-none object-contain" /> : <ImageSlotStatus image={image} startedAt={node.metadata?.generationStartedAt} />}
+            {image.content ? <DecodedCanvasImage key={image.content} src={source} fallbackSrc={image.content} storageKey={image.storageKey} alt={node.title} draggable={false} className="pointer-events-none h-full w-full select-none object-contain" /> : <ImageSlotStatus image={image} fallbackStage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} />}
             {image.content ? (
                 <div className="pointer-events-none absolute inset-x-2 top-2 flex items-center gap-1 opacity-0 transition-opacity duration-150 group-hover/node:pointer-events-auto group-hover/node:opacity-100">
                     <button type="button" className="flex h-8 min-w-0 flex-1 items-center justify-center gap-1 rounded-lg border px-1.5 text-[10px] font-medium shadow-[0_6px_18px_rgba(15,23,42,.16)] backdrop-blur-md transition hover:scale-[1.02]" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.toolbar.activeText }} title={t("common.download")} onClick={(event) => (event.stopPropagation(), onDownload())}>
@@ -1168,15 +1237,26 @@ function BatchImageFailureActions({ placement, onRetry, onDelete }: { placement:
     );
 }
 
-function ImageSlotStatus({ image, startedAt }: { image?: CanvasNodeImage; startedAt?: number }) {
+function ImageSlotStatus({ image, fallbackStage, startedAt }: { image?: CanvasNodeImage; fallbackStage?: GenerationStage; startedAt?: number }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const failed = image?.status === "error";
     return (
-        <div className="flex h-full w-full flex-col items-center justify-center gap-3 px-6 text-center" style={{ background: theme.node.fill, color: failed ? theme.node.text : theme.node.activeStroke }}>
-            {failed ? <span className="text-xs leading-5">{image.errorDetails || t("canvas.node.failed")}</span> : <div className="size-10 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />}
-            {!failed && <span className="text-[10px] tracking-[0.2em]">{t("canvas.node.generating")}</span>}
-            {image?.status === "loading" && <LiveGenerationTimer startedAt={startedAt} />}
+        <div className="flex h-full w-full flex-col items-center justify-center gap-2.5 px-5 text-center" style={{ background: theme.node.fill, color: failed ? theme.node.text : theme.node.activeStroke }}>
+            {failed ? (
+                <span className="text-xs leading-5">{image.errorDetails || t("canvas.node.failed")}</span>
+            ) : (
+                <>
+                    <div className="grid size-11 place-items-center rounded-2xl border" style={{ background: theme.glass.inset, borderColor: theme.node.stroke }}>
+                        <div className="size-5 animate-spin rounded-full border-2" style={{ borderColor: theme.node.stroke, borderTopColor: theme.node.activeStroke }} />
+                    </div>
+                    <span className="text-xs font-semibold tracking-wide" style={{ color: theme.node.text }}>{t("canvas.node.generating")}</span>
+                    <span data-generation-stage className="max-w-full break-words text-[11px] leading-snug" style={{ color: theme.node.muted }}>
+                        {formatGenerationStageLabel(image?.generationStage ?? fallbackStage)}
+                    </span>
+                    <LiveGenerationTimer startedAt={startedAt} />
+                </>
+            )}
         </div>
     );
 }

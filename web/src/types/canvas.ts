@@ -27,12 +27,14 @@ export enum CanvasNodeType {
 export type CanvasNodeTypeId = CanvasNodeType | (string & {});
 
 export type CanvasNodeStatus = "idle" | "success" | "loading" | "error";
+export type GenerationStage = "submitting" | "generating" | "fetching";
 export type CanvasGenerationMode = "text" | "image" | "video" | "audio";
 export type CanvasImageGenerationType = "generation" | "edit";
 
 export type CanvasNodeImage = {
     id: string;
     status: CanvasNodeStatus;
+    generationStage?: GenerationStage;
     errorDetails?: string;
     content: string;
     storageKey?: string;
@@ -45,6 +47,7 @@ export type CanvasNodeImage = {
 export type CanvasNodeText = {
     id: string;
     status: CanvasNodeStatus;
+    generationStage?: GenerationStage;
     errorDetails?: string;
     content: string;
 };
@@ -342,6 +345,7 @@ export type CanvasNodeMetadata = {
     composerContent?: string;
     prompt?: string;
     status?: CanvasNodeStatus;
+    generationStage?: GenerationStage;
     errorDetails?: string;
     fontSize?: number;
     generationStartedAt?: number;

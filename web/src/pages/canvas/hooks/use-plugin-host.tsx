@@ -70,9 +70,12 @@ export function usePluginHost(params: PluginHostParams) {
                 const config = { ...buildGenerationConfig(effectiveConfig, undefined, "image"), count: String(options?.count || 1), ...(options?.model ? { model: options.model } : {}), ...(options?.size ? { size: options.size } : {}), ...(options?.quality ? { quality: options.quality } : {}), ...(options?.resolution ? { imageResolution: options.resolution } : {}) };
                 ensureReady(config);
                 const references = toReferences(options?.references);
-                const requestOptions = { signal: options?.signal, waitForCompletion: options?.waitForCompletion };
+                const requestOptions = { signal: options?.signal, waitForCompletion: options?.waitForCompletion, onStageChange: options?.onStageChange };
                 const items = references.length ? await requestEdit(config, prompt, references, requestOptions) : await requestGeneration(config, prompt, requestOptions);
-                if (items.length && !options?.signal?.aborted) options?.onModelResult?.();
+                if (items.length && !options?.signal?.aborted) {
+                    options?.onStageChange?.("fetching");
+                    options?.onModelResult?.();
+                }
                 const images = await Promise.all(items.map(async (item) => {
                     try {
                         return await imageToDataUrl({ dataUrl: item.dataUrl }, { signal: options?.signal });
@@ -91,16 +94,19 @@ export function usePluginHost(params: PluginHostParams) {
                     ...(options?.seconds ? { videoSeconds: options.seconds } : {}),
                 };
                 ensureReady(config);
-                const file = await storeGeneratedVideo(await requestVideoGeneration(config, prompt, toReferences(options?.references), { signal: options?.signal }));
+                const result = await requestVideoGeneration(config, prompt, toReferences(options?.references), { signal: options?.signal, onStageChange: options?.onStageChange });
+                options?.onStageChange?.("fetching");
+                const file = await storeGeneratedVideo(result);
                 return { url: file.url, mimeType: file.mimeType, width: file.width, height: file.height, durationMs: file.durationMs };
             },
             generateText: async (prompt, options) => {
                 const config = { ...buildGenerationConfig(effectiveConfig, undefined, "text"), ...(options?.model ? { model: options.model } : {}) };
                 ensureReady(config);
+                options?.onStageChange?.("submitting");
                 const references = await Promise.all(toReferences(options?.references).map((image) => imageToDataUrl(image, { signal: options?.signal })));
                 const userContent: AiTextMessage["content"] = references.length ? [{ type: "text", text: prompt }, ...references.map((url) => ({ type: "image_url" as const, image_url: { url } }))] : prompt;
                 const messages: AiTextMessage[] = [...(options?.system ? [{ role: "system" as const, content: options.system }] : []), { role: "user" as const, content: userContent }];
-                const text = await requestImageQuestion(config, messages, (delta) => options?.onDelta?.(delta), { signal: options?.signal });
+                const text = await requestImageQuestion(config, messages, (delta) => options?.onDelta?.(delta), { signal: options?.signal, onStageChange: options?.onStageChange });
                 return { text };
             },
             // List configured models for a capability; labels use the model name without the channel prefix.

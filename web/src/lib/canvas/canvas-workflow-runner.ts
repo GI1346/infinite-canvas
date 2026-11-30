@@ -8,14 +8,13 @@ import { generationTaskKey, startCanvasImageTask, useGenerationRunnerStore, type
 import { imageOutputCropContext } from "@/lib/canvas/canvas-local-fusion";
 import { arrangeGrid } from "@/lib/canvas/canvas-grid-layout";
 import { getGroupWrapRect } from "@/lib/canvas/canvas-node-geometry";
-import { parseAspectRatio, parsePixelSize } from "@/lib/media-size";
-import { fitNodeSize, IMAGE_NODE_MAX_EDGE } from "@/lib/canvas/canvas-node-size";
+import { configNodeSize, fitNodeSize, TEXT_NODE_DEFAULT_SIZE } from "@/lib/canvas/canvas-node-size";
 import { imageMetadata, videoMetadata } from "@/lib/canvas/canvas-node-factory";
 import { CONCURRENT_TYPE, generationRows, selectedGenerationRows, runRowPool, runningTableBatches, type DxBatchRun } from "@/lib/canvas/dxos-table";
 import { uploadMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
 import { resolveModelRequestConfig, selectableModelsByCapability, type AiConfig } from "@/stores/use-config-store";
-import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
+import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata, GenerationStage } from "@/types/canvas";
 import type { CanvasPluginAi, PluginModelCapability } from "@/types/canvas-plugin";
 
 export type CanvasWorkflowHost = {
@@ -43,7 +42,7 @@ function stopRun(id: string, run: WorkflowRun) {
     try {
         if (visible(run.host, id)) {
             run.onStop?.();
-            write(run.host, id, { status: "idle", generationStartedAt: undefined, errorDetails: undefined });
+            write(run.host, id, { status: "idle", generationStartedAt: undefined, generationStage: undefined, errorDetails: undefined });
         }
     } finally { if (owns(id, run)) { activeRuns.delete(run.key); runningTableBatches.delete(run.key); } }
 }
@@ -79,17 +78,20 @@ async function runConcurrent(node: CanvasNodeData, host: CanvasWorkflowHost, opt
     run.onStop = () => {
         state.tasks.forEach((task) => {
             if (task.status !== "queued" && task.status !== "running") return;
-            task.status = "stopped"; task.error = "已停止";
-            task.outputIds.forEach((id) => { if (host.getNode(id)) host.applyOps([{ type: "update_node", id, metadata: { status: "error", generationStartedAt: undefined, errorDetails: task.error } }]); });
+            task.status = "stopped"; task.stage = undefined; task.error = "已停止";
+            task.outputIds.forEach((id) => { if (host.getNode(id)) host.applyOps([{ type: "update_node", id, metadata: { status: "error", generationStartedAt: undefined, generationStage: undefined, errorDetails: task.error } }]); });
         });
         state.state = "stopped"; publish();
     };
     runningTableBatches.add(run.key);
     if (run.imageTask) useGenerationRunnerStore.getState().updateTask(run.imageTask, { outputNodeIds: state.tasks.flatMap((task) => task.outputIds) });
-    write(host, node.id, { status: "loading", ...(run.imageTask ? startImageGenerationTiming(run.imageTask.startedAt) : {}), errorDetails: undefined }); publish();
+    write(host, node.id, { status: "loading", generationStage: "submitting", ...(run.imageTask ? startImageGenerationTiming(run.imageTask.startedAt) : {}), errorDetails: undefined }); publish();
     const group = nanoid(), origin = { x: node.position.x + node.width + 100, y: node.position.y };
-    const requestedSize = meta.imageAspectRatio === "auto" ? null : parsePixelSize(meta.size || host.getConfig().size) || parseAspectRatio(meta.imageAspectRatio || meta.size || host.getConfig().size);
-    const placeholderSize = mode === "image" ? requestedSize ? fitNodeSize(requestedSize.width * IMAGE_NODE_MAX_EDGE, requestedSize.height * IMAGE_NODE_MAX_EDGE) : { width: IMAGE_NODE_MAX_EDGE, height: IMAGE_NODE_MAX_EDGE } : { width: 300, height: 280 };
+    const placeholderSize = mode === "image"
+        ? configNodeSize(meta.imageAspectRatio === "auto" || !meta.imageAspectRatio ? "auto" : meta.imageAspectRatio || meta.size)
+        : mode === "video"
+          ? configNodeSize(meta.size || "16:9")
+          : { ...TEXT_NODE_DEFAULT_SIZE };
     const columns = Math.ceil(Math.sqrt(chosen.length));
     const placeholders: CanvasNodeData[] = chosen.map((row, index) => ({ id: state.tasks[index].outputIds[0], type: mode, title: `第 ${row.rowNumber} 行`, position: origin, ...placeholderSize, metadata: { groupId: group, status: "idle", prompt: [row.text, options.prompt ?? meta.prompt].filter(Boolean).join("\n"), model } }));
     const placed = arrangeGrid(placeholders, new Set(placeholders.map((item) => item.id)), columns, 40);
@@ -118,35 +120,51 @@ async function runConcurrent(node: CanvasNodeData, host: CanvasWorkflowHost, opt
             assertRun(host, node.id, run);
             if (signature() !== initialSignature) { controller.abort(); throw new Error("生成期间表格输入或模型设置发生变化，请重新运行"); }
             const task = state.tasks.find((item) => item.rowNumber === row.rowNumber)!;
-            const id = task.outputIds[0]; task.status = "running"; publish();
+            const id = task.outputIds[0]; task.status = "running"; task.stage = "submitting"; publish();
             const cropContext = imageOutputCropContext(row.media, host.getNodes(), host.getConnections());
             const prompt = [row.text, options.prompt ?? meta.prompt].filter(Boolean).join("\n"), references = row.media.map((media) => media.url);
+            const setRowStage = (stage: GenerationStage) => {
+                if (!active()) return;
+                if (task.stage !== stage) {
+                    task.stage = stage;
+                    publish();
+                }
+                if (host.getNode(id) && host.getNode(id)?.metadata?.generationStage !== stage) {
+                    write(host, id, { generationStage: stage });
+                }
+            };
             try {
                 if (!host.getNode(id)) throw new Error("生成结果节点已删除，未重新创建");
                 const startedAt = Date.now();
-                write(host, id, { status: "loading", ...(mode === "image" ? { cropContext, ...startImageGenerationTiming(startedAt) } : {}) });
+                write(host, id, { status: "loading", generationStage: "submitting", ...startImageGenerationTiming(startedAt), ...(mode === "image" ? { cropContext } : {}) });
                 if (row.media.some((media) => media.mediaType !== "image")) throw new Error("此批量入口当前只接收图片参考；视频或音频素材请使用画布原生对应节点");
                 let output: CanvasNodeMetadata;
                 if (mode === "image") {
-                    const result = await host.ai.generateImage(prompt, { model, references, count: 1, size: meta.imageAspectRatio === "auto" ? "auto" : meta.size, resolution: meta.imageResolution, quality: imageQualityForModel(model, meta.quality || host.getConfig().quality), signal });
+                    const result = await host.ai.generateImage(prompt, { model, references, count: 1, size: meta.imageAspectRatio === "auto" ? "auto" : meta.size, resolution: meta.imageResolution, quality: imageQualityForModel(model, meta.quality || host.getConfig().quality), signal, onStageChange: setRowStage });
                     assertRun(host, node.id, run);
                     if (!result.images.length) throw new Error("中转站未返回图片");
+                    setRowStage("fetching");
                     output = { ...imageMetadata(await uploadImage(result.images[0], { signal })), ...finishImageGenerationTiming(startedAt), cropContext };
                 } else if (mode === "video") {
-                    const result = await host.ai.generateVideo(prompt, { model, references, size: meta.size, seconds: meta.seconds, signal });
+                    const result = await host.ai.generateVideo(prompt, { model, references, size: meta.size, seconds: meta.seconds, signal, onStageChange: setRowStage });
                     assertRun(host, node.id, run);
-                    output = videoMetadata(await uploadMediaFile(result.url, "video"));
-                } else { output = { status: "success", content: (await host.ai.generateText(prompt, { model, references, signal })).text }; if (!output.content?.trim()) throw new Error("模型未返回内容"); }
+                    setRowStage("fetching");
+                    output = { ...videoMetadata(await uploadMediaFile(result.url, "video")), ...finishImageGenerationTiming(startedAt) };
+                } else {
+                    const generated = await host.ai.generateText(prompt, { model, references, signal, onStageChange: setRowStage });
+                    output = { status: "success", generationStage: undefined, generationStartedAt: undefined, content: generated.text };
+                    if (!output.content?.trim()) throw new Error("模型未返回内容");
+                }
                 assertRun(host, node.id, run);
                 if (signature() !== initialSignature) { controller.abort(); throw new Error("生成期间表格输入或模型设置发生变化，请重新运行"); }
                 if (!host.getNode(id)) throw new Error("生成结果节点已删除，未重新创建");
                 const current = host.getNode(id)!;
                 const size = mode === "image" && current.width === placeholderSize.width && current.height === placeholderSize.height && !current.metadata?.imageSizeManual && !current.metadata?.freeResize
                     ? fitNodeSize(output.naturalWidth!, output.naturalHeight!) : undefined;
-                updateOutput(id, output, size); task.status = "success";
+                updateOutput(id, output, size); task.status = "success"; task.stage = undefined;
             } catch (error) {
-                task.status = !active() || (error instanceof DOMException && error.name === "AbortError") ? "stopped" : "error"; task.error = error instanceof Error ? error.message : String(error);
-                if (owns(node.id, run) && visible(host, node.id) && host.getNode(id)) host.applyOps([{ type: "update_node", id, metadata: { status: "error", generationStartedAt: undefined, errorDetails: task.error } }]);
+                task.status = !active() || (error instanceof DOMException && error.name === "AbortError") ? "stopped" : "error"; task.stage = undefined; task.error = error instanceof Error ? error.message : String(error);
+                if (owns(node.id, run) && visible(host, node.id) && host.getNode(id)) host.applyOps([{ type: "update_node", id, metadata: { status: "error", generationStartedAt: undefined, generationStage: undefined, errorDetails: task.error } }]);
             } finally { publish(); }
         });
     } finally {
@@ -154,12 +172,12 @@ async function runConcurrent(node: CanvasNodeData, host: CanvasWorkflowHost, opt
         if (owns(node.id, run)) {
             state.tasks.forEach((task) => {
                 if (task.status !== "queued" && task.status !== "running") return;
-                task.status = "stopped"; task.error = "已停止";
-                if (visible(host, node.id)) task.outputIds.forEach((id) => { if (host.getNode(id)) write(host, id, { status: "error", generationStartedAt: undefined, errorDetails: task.error }); });
+                task.status = "stopped"; task.stage = undefined; task.error = "已停止";
+                if (visible(host, node.id)) task.outputIds.forEach((id) => { if (host.getNode(id)) write(host, id, { status: "error", generationStartedAt: undefined, generationStage: undefined, errorDetails: task.error }); });
             });
             state.state = active() ? "completed" : "stopped";
             publish();
-            if (visible(host, node.id)) write(host, node.id, { status: state.tasks.every((task) => task.status === "success") ? "success" : "error", generationStartedAt: undefined, errorDetails: state.tasks.filter((task) => task.status !== "success").map((task) => `第 ${task.rowNumber} 行：${task.error || "已停止"}`).join("\n") || undefined });
+            if (visible(host, node.id)) write(host, node.id, { status: state.tasks.every((task) => task.status === "success") ? "success" : "error", generationStartedAt: undefined, generationStage: undefined, errorDetails: state.tasks.filter((task) => task.status !== "success").map((task) => `第 ${task.rowNumber} 行：${task.error || "已停止"}`).join("\n") || undefined });
         }
     }
     assertRun(host, node.id, run);
@@ -204,7 +222,7 @@ export async function runWorkflowNode(nodeId: string, host: CanvasWorkflowHost, 
     } catch (error) {
         if (owns(nodeId, run) && visible(host, nodeId)) {
             const aborted = run.controller.signal.aborted || (error instanceof DOMException && error.name === "AbortError");
-            write(host, nodeId, { status: aborted ? "idle" : "error", generationStartedAt: undefined, errorDetails: aborted ? undefined : error instanceof Error ? error.message : String(error) });
+            write(host, nodeId, { status: aborted ? "idle" : "error", generationStartedAt: undefined, generationStage: undefined, errorDetails: aborted ? undefined : error instanceof Error ? error.message : String(error) });
         }
         throw error;
     } finally {

@@ -1,4 +1,4 @@
-import { CanvasNodeType, type CanvasNodeData, type CanvasConnection } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData, type CanvasConnection, type GenerationStage } from "@/types/canvas";
 
 export const TABLE_TYPE = "dxos:table";
 export const CONCURRENT_TYPE = "dxos:concurrent";
@@ -9,7 +9,7 @@ export type DxTable = { kind: "table"; version: 1; columns: string[]; rows: stri
 export type DxInputChannel = { id: string; mode?: "sequence" | "shared"; imagesOnly?: boolean; mediaNodeIds?: string[] };
 export type DxInputItem = { type: "media"; nodeId: string; url: string; storageKey?: string; mediaType: string; title: string } | { type: "text"; text: string };
 export type DxRow = { rowNumber: number; media: Extract<DxInputItem, { type: "media" }>[]; text: string };
-export type DxBatchRun = { id: string; state: "running" | "completed" | "stopped"; tasks: { rowNumber: number; status: "queued" | "running" | "success" | "error" | "stopped"; outputIds: string[]; error?: string }[] };
+export type DxBatchRun = { id: string; state: "running" | "completed" | "stopped"; tasks: { rowNumber: number; status: "queued" | "running" | "success" | "error" | "stopped"; stage?: GenerationStage; outputIds: string[]; error?: string }[] };
 
 // DXOS table v1: input channels are separate from editable data columns.
 export function emptyTable(): DxTable { return { kind: "table", version: 1, columns: ["字段 2", "字段 3"], rows: [["", ""], ["", ""], ["", ""]], selectedRows: [], mergedGroups: [] }; }

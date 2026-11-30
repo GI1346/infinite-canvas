@@ -27,6 +27,7 @@ import {
     type ModelCapability,
     type ModelChannel,
 } from "@/stores/use-config-store";
+import type { GenerationStage } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
 
@@ -48,7 +49,7 @@ export type RelayVideoTaskState =
     | { status: "completed"; result: RelayVideoTaskResult }
     | { status: "failed"; error: string };
 
-type RequestOptions = { signal?: AbortSignal };
+type RequestOptions = { signal?: AbortSignal; onStageChange?: (stage: GenerationStage) => void };
 type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
 
 type AutoDLInputRule = {
@@ -290,6 +291,7 @@ export async function pollSandVideoTask(
         if (status === "succeeded") {
             const videoUrl = data.output?.videoUrl || data.content?.video_url;
             if (!videoUrl) return { status: "failed", error: apiText("noPlayableVideo") };
+            options?.onStageChange?.("fetching");
             return { status: "completed", result: await downloadMediaResult(videoUrl, "video/mp4", options) };
         }
         if (status === "failed" || status === "canceled" || status === "cancelled" || status === "expired") {
@@ -376,18 +378,29 @@ function unwrapAutoDLPayload<T>(payload: { code?: string; msg?: string; message?
     return payload.data;
 }
 
-function inferAutoDLCapability(uuid: string, name?: string): ModelCapability {
-    const lower = `${uuid} ${name || ""}`.toLowerCase();
-    if (/tts|audio|music|voice|语音|音频/.test(lower) && !/to_video|生视频|video/.test(lower)) return "audio";
-    if (/video|h3|wan|sora|kling|animate|动迁|对口型|视频/.test(lower)) return "video";
-    if (/image|flux|sdxl|qwen.*image|z-image|文生图|图生图|生图/.test(lower)) return "image";
+function inferAutoDLCapability(uuid: string, name?: string, extraHint?: string): ModelCapability {
+    const lower = `${uuid} ${name || ""} ${extraHint || ""}`.toLowerCase();
+    if (/tts|audio|music|voice|cosyvoice|indextts|语音|音频|配音/.test(lower) && !/to_video|生视频|video/.test(lower)) return "audio";
+    if (/video|h3|wan|sora|kling|ltx|hunyuan|seedance|animate|动迁|动作迁移|对口型|视频/.test(lower)) return "video";
+    if (/image|flux|sdxl|qwen.*image|z-image|kolors|kontext|banana|文生图|图生图|生图|修图|抠图|超分|换装|换脸/.test(lower)) return "image";
     return guessCapability(uuid);
 }
+
+type AutoDLWorkflowItem = {
+    uuid?: string;
+    id?: string;
+    name?: string;
+    title?: string;
+    capability?: string;
+    category?: string;
+    type?: string;
+    output_type?: string;
+};
 
 export async function fetchAutoDLModels(channel: Pick<ModelChannel, "baseUrl" | "apiKey" | "models">): Promise<ChannelModel[]> {
     const root = autodlRootBaseUrl(channel.baseUrl);
     const headers = autodlHeaders(channel.apiKey);
-    const items: Array<{ uuid?: string; name?: string }> = [];
+    const items: AutoDLWorkflowItem[] = [];
     let page = 1;
     let maxPage = 1;
     try {
@@ -395,7 +408,7 @@ export async function fetchAutoDLModels(channel: Pick<ModelChannel, "baseUrl" | 
             const response = await axios.post<{
                 code?: string;
                 msg?: string;
-                data?: { list?: Array<{ uuid?: string; name?: string }>; max_page?: number; result_total?: number };
+                data?: { list?: AutoDLWorkflowItem[]; max_page?: number; result_total?: number };
             }>(
                 withLocalProxy(`${root}/api/v1/comfyui/workflows`),
                 { page_index: page, page_size: 100 },
@@ -411,13 +424,15 @@ export async function fetchAutoDLModels(channel: Pick<ModelChannel, "baseUrl" | 
         const existing = new Map((channel.models || []).map((m) => [m.name, m]));
         const deduped = new Map<string, ChannelModel>();
         for (const item of items) {
-            const id = item.uuid?.trim();
+            const id = (item.uuid || item.id || "").trim();
             if (!id) continue;
             const prev = existing.get(id);
-            const label = prev?.label || item.name?.trim() || undefined;
+            const rawName = (item.name || item.title || "").trim();
+            const label = prev?.label || rawName || undefined;
+            const hint = [item.capability, item.category, item.type, item.output_type].filter(Boolean).join(" ");
             deduped.set(id, {
                 name: id,
-                capability: prev?.capability || inferAutoDLCapability(id, item.name),
+                capability: prev?.capability || inferAutoDLCapability(id, rawName, hint),
                 ...(label ? { label } : {}),
             });
         }
@@ -478,14 +493,78 @@ async function fetchAutoDLWorkflowRules(
     return null;
 }
 
-function autodlSlotKind(rule: AutoDLInputRule): "image" | "audio" | "video" | null {
-    if (rule.type === "image" || rule.type === "audio" || rule.type === "video") return rule.type;
+export type AutoDLWorkflowSpec = {
+    durationRange?: { min: number; max: number };
+    resolutionTiers?: string[];
+};
+
+export async function fetchAutoDLWorkflowSpec(
+    config: Pick<AiConfig, "baseUrl" | "apiKey">,
+    workflowId: string,
+    signal?: AbortSignal,
+): Promise<AutoDLWorkflowSpec | null> {
+    if (!config.baseUrl.trim() || !config.apiKey.trim() || !workflowId.trim()) return null;
+    const rules = await fetchAutoDLWorkflowRules(config, workflowId.trim(), signal);
+    if (!rules) return null;
+    const spec: AutoDLWorkflowSpec = {};
+    const durationField = ["duration", "audio_duration", "seconds", "video_duration", "length"].find((key) => key in rules);
+    if (durationField) {
+        const rule = rules[durationField];
+        const optionNums = normalizeAutoDLOptions(rule?.options)
+            .map((opt) => Number(String(opt.value).replace(/[^\d.]/g, "")))
+            .filter((n) => Number.isFinite(n) && n > 0);
+        if (optionNums.length) {
+            spec.durationRange = { min: Math.min(...optionNums), max: Math.max(...optionNums) };
+        } else if (typeof rule?.min === "number" || typeof rule?.max === "number") {
+            const min = typeof rule.min === "number" && rule.min > 0 ? Math.floor(rule.min) : 1;
+            const max = typeof rule.max === "number" && rule.max >= min ? Math.floor(rule.max) : Math.max(min, 15);
+            spec.durationRange = { min, max };
+        }
+    }
+    const resolutionRule = rules.resolution;
+    if (resolutionRule && typeof resolutionRule === "object") {
+        const options = normalizeAutoDLOptions(resolutionRule.options);
+        const tiers = Array.from(
+            new Set(
+                options
+                    .map((opt) => {
+                        const text = opt.text;
+                        if (/\b4k\b/i.test(text)) return "2160";
+                        if (/\b2k\b/i.test(text)) return "1440";
+                        const pMatch = text.match(/(\d{3,4})\s*p/i);
+                        if (pMatch) return pMatch[1];
+                        const dims = text.match(/(\d{3,4})\s*[*xX×]\s*(\d{3,4})/);
+                        if (dims) return String(Math.min(Number(dims[1]), Number(dims[2])));
+                        return "";
+                    })
+                    .filter((tier) => Boolean(tier && Number(tier) >= 240)),
+            ),
+        ).sort((a, b) => Number(a) - Number(b));
+        if (tiers.length) spec.resolutionTiers = tiers;
+    }
+    return spec.durationRange || spec.resolutionTiers ? spec : null;
+}
+
+function autodlSlotKind(rule: AutoDLInputRule, fieldName = ""): "image" | "audio" | "video" | null {
+    const rawType = typeof rule.type === "string" ? rule.type.trim().toLowerCase() : "";
+    if (rawType === "image" || rawType === "audio" || rawType === "video") return rawType;
     const accepts = Array.isArray(rule.accept_types) ? rule.accept_types : [];
     for (const mime of accepts) {
         if (typeof mime !== "string") continue;
         if (mime.startsWith("image/")) return "image";
         if (mime.startsWith("audio/")) return "audio";
         if (mime.startsWith("video/")) return "video";
+    }
+    const lowerName = fieldName.toLowerCase();
+    if (!lowerName) return null;
+    if (/^(?:first_frame|last_frame|start_frame|end_frame|ref_image|input_image|source_image|target_image|person_image|character_image|portrait|face_image|image)(?:[_-]?\d+)?$/.test(lowerName) || /(?:^|_)(?:frame|image|img|photo)(?:_|\d|$)/.test(lowerName)) {
+        if (!/size|width|height|ratio|count|num|format|quality|resolution|prompt/.test(lowerName)) return "image";
+    }
+    if (/^(?:ref_video|input_video|source_video|driving_video|motion_video|video)(?:[_-]?\d+)?$/.test(lowerName) || /(?:^|_)video(?:_url|_file|_\d|$)/.test(lowerName)) {
+        if (!/duration|seconds|length|fps|width|height|size|ratio|resolution|quality|prompt/.test(lowerName)) return "video";
+    }
+    if (/^(?:ref_audio|input_audio|voice_audio|audio)(?:[_-]?\d+)?$/.test(lowerName) || /(?:^|_)(?:audio|voice|music)(?:_url|_file|_\d|$)/.test(lowerName)) {
+        if (!/duration|seconds|length|generate|enable|prompt|speed|format/.test(lowerName)) return "audio";
     }
     return null;
 }
@@ -595,6 +674,57 @@ function pickAutoDLResolution(
     return best.value;
 }
 
+function pickAutoDLDuration(
+    rule: AutoDLInputRule | undefined,
+    rawSeconds: string | undefined,
+): string | number {
+    const requested = Math.round(Number(rawSeconds) || Number(rule?.default) || 5);
+    const options = normalizeAutoDLOptions(rule?.options);
+    if (options.length) {
+        let best = options[0];
+        let bestDiff = Infinity;
+        for (const option of options) {
+            const numeric = Number(String(option.value).replace(/[^\d.]/g, ""));
+            if (!Number.isFinite(numeric)) continue;
+            const diff = Math.abs(numeric - requested);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = option;
+            }
+        }
+        return best.value;
+    }
+    const min = typeof rule?.min === "number" ? rule.min : 1;
+    const max = typeof rule?.max === "number" ? rule.max : 15;
+    return Math.max(min, Math.min(max, requested));
+}
+
+function pickAutoDLAspectRatio(rawOptions: unknown, size: string | undefined, fallback?: string | number): string | number | undefined {
+    const ratio = inferVideoRatio(size || "16:9");
+    const desired = ratio === "auto" ? "16:9" : ratio;
+    const options = normalizeAutoDLOptions(rawOptions);
+    if (!options.length) return desired || fallback;
+    const exact = options.find((opt) => String(opt.value).trim() === desired || opt.text.includes(desired));
+    if (exact) return exact.value;
+    const desiredParsed = parseAspectRatio(desired);
+    if (desiredParsed) {
+        const target = desiredParsed.width / desiredParsed.height;
+        let best = options[0];
+        let bestDiff = Infinity;
+        for (const option of options) {
+            const parsed = parseAspectRatio(option.text);
+            if (!parsed) continue;
+            const diff = Math.abs(parsed.width / parsed.height - target);
+            if (diff < bestDiff) {
+                bestDiff = diff;
+                best = option;
+            }
+        }
+        return best.value;
+    }
+    return fallback ?? options[0].value;
+}
+
 async function buildAutoDLBody(
     workflowId: string,
     rules: Record<string, AutoDLInputRule> | null,
@@ -608,18 +738,20 @@ async function buildAutoDLBody(
     const trimmedPrompt = prompt.trim();
 
     if (rules && Object.keys(rules).length > 0) {
-        const promptField = "prompt" in rules ? "prompt" : "prompt_text" in rules ? "prompt_text" : null;
+        const promptField =
+            ["prompt", "prompt_text", "positive_prompt", "text", "prompt_en", "caption"].find((key) => key in rules) ||
+            Object.entries(rules).find(([key, rule]) => {
+                if (!rule || typeof rule !== "object" || autodlSlotKind(rule, key) !== null) return false;
+                return /(?:prompt|caption|text)/i.test(key) && !/negative|neg_/i.test(key);
+            })?.[0] ||
+            null;
         if (promptField && trimmedPrompt) {
             body[promptField] = trimmedPrompt;
         }
 
-        const durationField = "duration" in rules ? "duration" : "audio_duration" in rules ? "audio_duration" : null;
+        const durationField = ["duration", "audio_duration", "seconds", "video_duration", "length"].find((key) => key in rules) || null;
         if (durationField) {
-            const rule = rules[durationField];
-            const raw = Math.round(Number(config.videoSeconds) || Number(rule?.default) || 5);
-            const min = typeof rule?.min === "number" ? rule.min : 1;
-            const max = typeof rule?.max === "number" ? rule.max : 15;
-            body[durationField] = Math.max(min, Math.min(max, raw));
+            body[durationField] = pickAutoDLDuration(rules[durationField], config.videoSeconds);
         }
 
         if ("resolution" in rules && rules.resolution && typeof rules.resolution === "object") {
@@ -630,19 +762,31 @@ async function buildAutoDLBody(
             if (picked !== undefined && String(picked).trim() !== "") body.resolution = picked;
         }
 
+        const ratioField = ["aspect_ratio", "ratio"].find((key) => key in rules);
+        if (ratioField && rules[ratioField] && typeof rules[ratioField] === "object") {
+            const rule = rules[ratioField];
+            const fallbackDefault =
+                typeof rule.default === "string" || typeof rule.default === "number" ? rule.default : undefined;
+            const picked = pickAutoDLAspectRatio(rule.options, config.size, fallbackDefault);
+            if (picked !== undefined && String(picked).trim() !== "") body[ratioField] = picked;
+        }
+
         const mode = resolveEffectiveVideoMode(config.videoMode, imageUrls.length, videoUrls.length + audioUrls.length);
         const imageQueue = mode === "text" ? [] : [...imageUrls];
         const videoQueue = mode === "reference" ? [...videoUrls] : [];
         const audioQueue = mode === "reference" ? [...audioUrls] : [];
 
+        const firstFrameField = ["first_frame", "start_frame"].find((key) => key in rules);
+        const lastFrameField = ["last_frame", "end_frame"].find((key) => key in rules);
+
         // Fill explicit first_frame / last_frame according to effective video mode before numbered ref_image_* slots
         if (mode === "first") {
-            if ("first_frame" in rules && imageQueue.length) body.first_frame = imageQueue.shift();
+            if (firstFrameField && imageQueue.length) body[firstFrameField] = imageQueue.shift();
         } else if (mode === "last") {
-            if ("last_frame" in rules && imageQueue.length) body.last_frame = imageQueue.shift();
+            if (lastFrameField && imageQueue.length) body[lastFrameField] = imageQueue.shift();
         } else if (mode === "frames") {
-            if ("first_frame" in rules && imageQueue.length) body.first_frame = imageQueue.shift();
-            if ("last_frame" in rules && imageQueue.length) body.last_frame = imageQueue.shift();
+            if (firstFrameField && imageQueue.length) body[firstFrameField] = imageQueue.shift();
+            if (lastFrameField && imageQueue.length) body[lastFrameField] = imageQueue.shift();
         }
 
         const sortedNames = Object.keys(rules).sort(naturalCompare);
@@ -650,16 +794,21 @@ async function buildAutoDLBody(
             if (name in body) continue;
             const rule = rules[name];
             if (!rule || typeof rule !== "object") continue;
-            if ((mode === "last" && name === "first_frame" && !rule.required) || (mode === "first" && name === "last_frame" && !rule.required)) continue;
-            const kind = autodlSlotKind(rule);
+            if ((mode === "last" && name === firstFrameField && !rule.required) || (mode === "first" && name === lastFrameField && !rule.required)) continue;
+            const kind = autodlSlotKind(rule, name);
             if (kind === "image" && imageQueue.length) {
                 body[name] = imageQueue.shift();
             } else if (kind === "video" && videoQueue.length) {
                 body[name] = videoQueue.shift();
             } else if (kind === "audio" && audioQueue.length) {
                 body[name] = audioQueue.shift();
-            } else if (kind === null && rule.required && rule.default !== undefined) {
-                body[name] = rule.default;
+            } else if (kind === null && rule.required) {
+                if (rule.default !== undefined && rule.default !== null && String(rule.default).trim() !== "") {
+                    body[name] = rule.default;
+                } else {
+                    const opts = normalizeAutoDLOptions(rule.options);
+                    if (opts.length) body[name] = opts[0].value;
+                }
             }
         }
 
@@ -669,12 +818,13 @@ async function buildAutoDLBody(
             const value = body[name];
             const missing = value === undefined || value === null || String(value).trim() === "";
             if (!missing) continue;
-            const kind = autodlSlotKind(rule);
-            if (name === "first_frame" || name === "last_frame") throw new Error(`工作流 ${workflowId} 需要提供首帧和尾帧参考图`);
+            const kind = autodlSlotKind(rule, name);
+            if (name === firstFrameField) throw new Error(`工作流 ${workflowId} 需要提供首帧参考图（${name}）`);
+            if (name === lastFrameField) throw new Error(`工作流 ${workflowId} 需要提供尾帧参考图（${name}）`);
             if (kind === "image") throw new Error(`工作流 ${workflowId} 缺少必填参考图（${name}）`);
             if (kind === "video") throw new Error(`工作流 ${workflowId} 缺少必填参考视频（${name}）`);
             if (kind === "audio") throw new Error(`工作流 ${workflowId} 缺少必填参考音频（${name}）`);
-            if (name === "prompt" || name === "prompt_text") throw new Error(`工作流 ${workflowId} 需要填写提示词`);
+            if (name === promptField) throw new Error(`工作流 ${workflowId} 需要填写提示词`);
         }
         return body;
     }
@@ -730,7 +880,27 @@ async function submitAutoDLWorkflow(
     return data.task_id;
 }
 
-type AutoDLResultItem = { url?: string; type?: string; file_type?: string; output_type?: string };
+type AutoDLResultItem = { url?: string; file_url?: string; download_url?: string; type?: string; file_type?: string; output_type?: string };
+
+function normalizeAutoDLResults(raw: unknown): AutoDLResultItem[] {
+    if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        return trimmed ? [{ url: trimmed }] : [];
+    }
+    if (!Array.isArray(raw)) return [];
+    const items: AutoDLResultItem[] = [];
+    for (const entry of raw) {
+        if (typeof entry === "string") {
+            const trimmed = entry.trim();
+            if (trimmed) items.push({ url: trimmed });
+        } else if (entry && typeof entry === "object") {
+            const rec = entry as AutoDLResultItem;
+            const url = [rec.url, rec.file_url, rec.download_url].find((u): u is string => typeof u === "string" && Boolean(u.trim()));
+            if (url) items.push({ ...rec, url: url.trim() });
+        }
+    }
+    return items;
+}
 
 async function queryAutoDLTask(
     config: Pick<AiConfig, "baseUrl" | "apiKey">,
@@ -740,7 +910,7 @@ async function queryAutoDLTask(
     const response = await axios.get<{
         code?: string;
         msg?: string;
-        data?: { status?: string; message?: string; results?: AutoDLResultItem[] };
+        data?: { status?: string; message?: string; results?: unknown; outputs?: unknown; url?: string; video_url?: string; output_url?: string };
     }>(
         withLocalProxy(`${autodlRootBaseUrl(config.baseUrl)}/api/v1/comfyui/comfyui_workflow/result/${encodeURIComponent(taskId)}`),
         { headers: autodlHeaders(config.apiKey, false), signal },
@@ -748,7 +918,15 @@ async function queryAutoDLTask(
     const data = unwrapAutoDLPayload(response.data, apiText("videoTaskQueryFailed"));
     const status = String(data.status || "").trim().toUpperCase();
     if (status === "SUCCESS" || status === "COMPLETED" || status === "COMPLETE" || status === "DONE") {
-        return { status: "completed", results: Array.isArray(data.results) ? data.results : [] };
+        const normalized = [
+            ...normalizeAutoDLResults(data.results),
+            ...normalizeAutoDLResults(data.outputs),
+            ...normalizeAutoDLResults(data.video_url),
+            ...normalizeAutoDLResults(data.output_url),
+            ...normalizeAutoDLResults(data.url),
+        ];
+        const deduped = Array.from(new Map(normalized.filter((item) => item.url).map((item) => [item.url!, item])).values());
+        return { status: "completed", results: deduped };
     }
     if (status === "FAILED" || status === "FAILURE" || status === "FAIL" || status === "ERROR") {
         return { status: "failed", error: data.message || response.data?.msg || apiText("videoGenerationFailed") };
@@ -765,6 +943,7 @@ export async function createAutoDLVideoTask(
 ): Promise<{ id: string; provider: "autodl"; model: string }> {
     const workflowId = modelOptionName(model).trim();
     try {
+        options?.onStageChange?.("submitting");
         const [rules, imageUrls, videoUrls, audioUrls] = await Promise.all([
             fetchAutoDLWorkflowRules(config, workflowId, options?.signal),
             Promise.all(references.map((image) => imageToDataUrl(image))),
@@ -788,9 +967,10 @@ export async function pollAutoDLVideoTask(
         const state = await queryAutoDLTask(config, taskId, options?.signal);
         if (state.status === "pending" || state.status === "failed") return state;
         const preferred =
-            state.results.find((item) => item.url && /video|mp4|webm|mov/i.test(`${item.type || ""} ${item.file_type || ""} ${item.url}`)) ||
+            state.results.find((item) => item.url && /video|mp4|webm|mov/i.test(`${item.type || ""} ${item.file_type || ""} ${item.output_type || ""} ${item.url}`)) ||
             state.results.find((item) => Boolean(item.url));
         if (!preferred?.url) return { status: "failed", error: apiText("noPlayableVideo") };
+        options?.onStageChange?.("fetching");
         return { status: "completed", result: await downloadMediaResult(preferred.url, "video/mp4", options) };
     } catch (error) {
         throw new Error(readRelayError(error, apiText("videoTaskQueryFailed")));
@@ -805,12 +985,14 @@ export async function requestAutoDLImages(
 ): Promise<Array<{ id: string; dataUrl: string }>> {
     const workflowId = modelOptionName(config.model || config.imageModel).trim();
     try {
+        options?.onStageChange?.("submitting");
         const [rules, imageUrls] = await Promise.all([
             fetchAutoDLWorkflowRules(config, workflowId, options?.signal),
             Promise.all(references.map((image) => imageToDataUrl(image))),
         ]);
         const body = await buildAutoDLBody(workflowId, rules, prompt, imageUrls, [], [], config);
         const taskId = await submitAutoDLWorkflow(config, workflowId, body, options?.signal);
+        options?.onStageChange?.("generating");
 
         for (let attempt = 0; attempt < 120; attempt += 1) {
             if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -819,6 +1001,7 @@ export async function requestAutoDLImages(
             if (state.status === "completed") {
                 const urls = state.results.map((item) => item.url).filter((u): u is string => Boolean(u));
                 if (!urls.length) throw new Error("AutoDL 工作流未返回图片结果");
+                options?.onStageChange?.("fetching");
                 const downloaded = await Promise.all(
                     urls.map(async (url) => {
                         try {
@@ -844,9 +1027,11 @@ export async function requestAutoDLImages(
 export async function requestAutoDLAudio(config: AiConfig, prompt: string, options?: RequestOptions): Promise<Blob> {
     const workflowId = modelOptionName(config.model || config.audioModel).trim();
     try {
+        options?.onStageChange?.("submitting");
         const rules = await fetchAutoDLWorkflowRules(config, workflowId, options?.signal);
         const body = await buildAutoDLBody(workflowId, rules, prompt, [], [], [], config);
         const taskId = await submitAutoDLWorkflow(config, workflowId, body, options?.signal);
+        options?.onStageChange?.("generating");
 
         for (let attempt = 0; attempt < 120; attempt += 1) {
             if (options?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
@@ -855,6 +1040,7 @@ export async function requestAutoDLAudio(config: AiConfig, prompt: string, optio
             if (state.status === "completed") {
                 const target = state.results.find((item) => Boolean(item.url));
                 if (!target?.url) throw new Error(apiText("audioGenerationFailed"));
+                options?.onStageChange?.("fetching");
                 const res = await axios.get<Blob>(withLocalProxy(target.url), { responseType: "blob", signal: options?.signal });
                 return res.data.type.startsWith("audio/") ? res.data : new Blob([res.data], { type: "audio/wav" });
             }
@@ -1194,8 +1380,12 @@ export async function pollRouterApiVideoTask(
             const url = [video.video_url, video.result_url, video.url, (video as { content?: { video_url?: string; url?: string } }).content?.video_url, (video as { content?: { video_url?: string; url?: string } }).content?.url].find(
                 (u): u is string => typeof u === "string" && /^https?:\/\//i.test(u),
             );
-            if (url) return { status: "completed", result: await downloadMediaResult(url, "video/mp4", options) };
+            if (url) {
+                options?.onStageChange?.("fetching");
+                return { status: "completed", result: await downloadMediaResult(url, "video/mp4", options) };
+            }
             if (video.status === "completed") {
+                options?.onStageChange?.("fetching");
                 const content = await axios.get<Blob>(buildApiUrl(config.baseUrl, `/videos/${encodeURIComponent(rawId)}/content`), {
                     headers: routerApiHeaders(config.apiKey),
                     responseType: "blob",
@@ -1233,6 +1423,7 @@ export async function pollRouterApiVideoTask(
             if (!data?.result_url || !/^https?:\/\//i.test(data.result_url)) {
                 return { status: "failed", error: apiText("noPlayableVideo") };
             }
+            options?.onStageChange?.("fetching");
             return { status: "completed", result: await downloadMediaResult(data.result_url, "video/mp4", options) };
         }
         if (status === "FAILURE" || status === "FAILED") {
@@ -1357,6 +1548,7 @@ export async function requestS65535Images(
     const fullPrompt = systemPrompt ? `${systemPrompt}\n\n${prompt}` : prompt;
 
     try {
+        options?.onStageChange?.("submitting");
         const imageDataUrls = await Promise.all(references.map((image) => imageToDataUrl(image)));
         const isMaskRequest = references.length === 2 && references[1]?.name === "mask.png" && !/gemini|nano[-_ ]?banana/i.test(modelName);
 
@@ -1384,6 +1576,7 @@ export async function requestS65535Images(
             )
         ).data;
         if (!created?.id) throw new Error(resolveS65535TaskError(created, apiText("noImageReturned")));
+        options?.onStageChange?.("generating");
 
         const startedAt = Date.now();
         const deadline = startedAt + S65535_TASK_POLL_TIMEOUT_MS;
@@ -1417,6 +1610,7 @@ export async function requestS65535Images(
                     : [];
                 const sources = urls.length ? urls : b64Items;
                 if (!sources.length) throw new Error(apiText("noImageReturned"));
+                options?.onStageChange?.("fetching");
                 return Promise.all(
                     sources.map(async (source) => {
                         if (source.startsWith("data:")) return { id: nanoid(), dataUrl: source };
@@ -1544,6 +1738,7 @@ export async function pollS65535VideoTask(
                     (u): u is string => typeof u === "string" && Boolean(u.trim()),
                 ) || "";
             if (!rawUrl) return { status: "failed", error: apiText("noPlayableVideo") };
+            options?.onStageChange?.("fetching");
             const resolved = resolveS65535DownloadUrl(config.baseUrl, rawUrl);
             if (!/^https?:\/\//i.test(rawUrl)) {
                 const content = await axios.get<Blob>(withLocalProxy(resolved), {
