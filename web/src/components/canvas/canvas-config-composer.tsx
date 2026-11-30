@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "react";
+import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, Ref } from "react";
 import { App, Button, Image } from "antd";
 import { FileText, Group, History, Image as ImageIcon, Images, Music2, Upload, Video, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -39,6 +39,11 @@ type CanvasConfigComposerProps = {
     onRun?: () => void;
     placeholder?: string;
     ariaLabel?: string;
+    composerRef?: Ref<ConfigComposerHandle>;
+};
+
+export type ConfigComposerHandle = {
+    insertReferenceByNodeId: (targetNodeId: string) => void;
 };
 
 type Token =
@@ -51,7 +56,7 @@ type MentionState = {
 
 export const CONFIG_REFERENCE_PATTERN = /@\[node:([^\]]+)\]/g;
 
-export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInputs, connectedNodes = [], imageNumbers, embedded = false, expanded = false, compact = false, fontSize, onChange, onClose, onDisconnectReference, onStartReferenceSelection, onReorderReferences, onAddImageReference, onRun, placeholder, ariaLabel }: CanvasConfigComposerProps) {
+export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInputs, connectedNodes = [], imageNumbers, embedded = false, expanded = false, compact = false, fontSize, onChange, onClose, onDisconnectReference, onStartReferenceSelection, onReorderReferences, onAddImageReference, onRun, placeholder, ariaLabel, composerRef }: CanvasConfigComposerProps) {
     const { t } = useTranslation();
     const { message } = App.useApp();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -152,6 +157,28 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
         onChange(serializeEditor(editor));
     };
 
+    useImperativeHandle(
+        composerRef,
+        () => ({
+            insertReferenceByNodeId: (targetNodeId: string) => {
+                const direct = referenceById.get(targetNodeId);
+                if (direct) {
+                    insertReference(direct);
+                    return;
+                }
+                for (const item of inputs) {
+                    if (item.type === "group") {
+                        const child = item.children.find((entry) => entry.nodeId === targetNodeId);
+                        if (child) {
+                            insertReference(child);
+                            return;
+                        }
+                    }
+                }
+            },
+        }),
+    );
+
     const openPicker = (tab: "all" | "history" | "gallery") => { rememberCaret(); closeMention(); setPickerTab(tab); };
     const addImage = async (item: GalleryImage) => {
         if (!onAddImageReference) return;
@@ -177,7 +204,7 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
                 </div>
                 <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0" icon={<X className="size-3.5" />} onClick={onClose} />
             </div>}
-            {!embedded && <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} onReorder={onReorderReferences} fontSize={fontSize} />}
+            {!embedded && <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} onReorder={onReorderReferences} onQuickMention={(refNode) => { const direct = referenceById.get(refNode.id); if (direct) insertReference(direct); }} fontSize={fontSize} />}
             {embedded && <div data-config-text-inputs className={compact ? "flex max-h-8 shrink-0 flex-wrap gap-1 overflow-y-auto empty:hidden" : "mb-1.5 flex shrink-0 flex-wrap gap-1.5"}>{inputs.flatMap((input) => (input.type === "group" ? input.children : [input]).flatMap((child) => child.type === "text" ? [{ child, sourceId: input.nodeId }] : [])).map(({ child, sourceId }) =>
                 <span key={sourceId + ":" + child.nodeId} title={child.text || child.title} className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-xs" style={{ background: theme.toolbar.activeBg, color: theme.node.text, fontSize, lineHeight: fontSize ? 1.5 : undefined }}><FileText size={fontSize || 12} /><span className="truncate">{child.title || "文本提示词"}</span>{onDisconnectReference && <button type="button" aria-label={`移除引用 ${child.title || "文本"}`} className="shrink-0 opacity-70 hover:opacity-100" onClick={() => onDisconnectReference(sourceId, nodeId)}><X size={12} /></button>}</span>
             )}</div>}
@@ -347,31 +374,44 @@ function ResourcePreview({ input }: { input: NodeGenerationInput }) {
     );
 }
 
+function truncateChipTitle(value: string, maxChars = 5) {
+    const clean = value.trim();
+    if (!clean) return "";
+    const chars = Array.from(clean);
+    return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}...` : clean;
+}
+
 function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationInput[], theme: (typeof canvasThemes)[keyof typeof canvasThemes], onImagePreview: (url: string) => void, fontSize?: number) {
     const wrapper = document.createElement("span");
     wrapper.contentEditable = "false";
     wrapper.dataset.referenceNodeId = input.nodeId;
-    wrapper.className = "mx-px inline-flex h-7 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
-    Object.assign(wrapper.style, chipStyle(theme), fontSize ? { fontSize: `${fontSize}px`, height: "1.25em", maxWidth: "10em" } : {});
     if (input.type === "image" && input.image) {
+        wrapper.className = "mx-0.5 inline-flex h-[1.25em] items-center gap-1 whitespace-nowrap rounded px-1 align-middle leading-none";
+        Object.assign(wrapper.style, { background: theme.glass.inset, color: theme.node.text }, fontSize ? { fontSize: `${fontSize}px` } : {});
+        wrapper.title = input.title;
         const image = document.createElement("img");
         image.src = input.image.dataUrl;
         image.alt = input.title;
-        image.className = "size-7 rounded object-cover";
-        wrapper.className = "mx-px inline-flex size-7 items-center justify-center overflow-hidden rounded align-middle";
-        wrapper.style.width = "28px";
-        wrapper.style.height = "28px";
+        image.draggable = false;
+        image.className = "size-[1em] shrink-0 rounded-[2px] object-cover";
+        const label = document.createElement("span");
+        label.className = "leading-none";
+        label.textContent = truncateChipTitle(input.title || "图片", 5);
         wrapper.appendChild(image);
+        wrapper.appendChild(label);
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
             onImagePreview(input.image?.dataUrl || "");
         });
     } else {
+        wrapper.className = "mx-0.5 inline-flex h-[1.25em] max-w-40 items-center justify-center overflow-hidden rounded border px-1 leading-none align-middle";
+        Object.assign(wrapper.style, chipStyle(theme), fontSize ? { fontSize: `${fontSize}px` } : {});
         wrapper.title = input.type === "group" ? input.title : input.text || input.title;
         const text = document.createElement("span");
-        text.className = "block truncate";
-        text.textContent = input.type === "text" ? input.text || input.title : input.title;
+        text.className = "block truncate leading-none";
+        const rawTitle = input.type === "text" ? input.title || input.text || "文本" : input.title;
+        text.textContent = truncateChipTitle(rawTitle, 5);
         wrapper.appendChild(text);
     }
     return wrapper;

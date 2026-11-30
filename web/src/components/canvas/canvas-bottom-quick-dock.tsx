@@ -167,20 +167,30 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
         uploadUrls.current.forEach((url) => { if (!retained.has(url)) { URL.revokeObjectURL(url); uploadUrls.current.delete(url); } });
     }, [uploads, last]);
 
+    const selectedTextPrompt = selectedNodes
+        .filter((node) => node.type === "text")
+        .map((node) => (node.metadata?.content || node.metadata?.composerContent || node.metadata?.prompt || "").trim())
+        .filter(Boolean)
+        .join("\n");
+    const canSubmit = Boolean(prompt.trim() || selectedTextPrompt);
+
     const saveHistory = (next: QuickDockHistoryItem[]) => {
         setHistory(next);
         try { localStorage.setItem(historyKey, JSON.stringify(next)); } catch { /* Keep session history if storage is full. */ }
     };
     const submit = async () => {
         const text = prompt.trim();
-        if (submittingRef.current || !text) return;
+        if (submittingRef.current || !canSubmit) return;
         submittingRef.current = true; setSubmitting(true);
         const sourceNodeIds = selectedNodes.map(({ id }) => id);
         const payload = { prompt: text, sourceNodeIds, extraUploads: uploads, model, aspectRatio: ratio, resolution, quality: imageQualityForModel(model, quality), count };
         try {
             const result = await onSubmitGenerate(payload);
             if (!result?.createdNodeIds.length) return;
-            saveHistory([{ id: nanoid(), text, createdAt: Date.now(), refCount: selectedNodes.filter(({ type }) => type === "image").length + uploads.length }, ...history.filter((item) => item.text !== text)].slice(0, historyLimit));
+            const historyText = text || selectedTextPrompt;
+            if (historyText) {
+                saveHistory([{ id: nanoid(), text: historyText, createdAt: Date.now(), refCount: selectedNodes.filter(({ type }) => type === "image").length + uploads.length }, ...history.filter((item) => item.text !== historyText)].slice(0, historyLimit));
+            }
             setLast({ ...payload, count: result.createdNodeIds.length, createdNodeIds: result.createdNodeIds });
             setPrompt(""); setUploads([]); setHistoryOpen(false);
         } catch (error) { message.error(error instanceof Error ? error.message : "无法创建图片任务"); }
@@ -329,7 +339,7 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
                             )}
                         </QuickDockParamMenu>
                     </div>
-                    <button type="button" aria-label="提交快捷生图" title="生成 (Ctrl+Enter)" disabled={!prompt.trim() || submitting} className="grid size-7 shrink-0 place-items-center rounded-xl text-white shadow-sm transition hover:opacity-95 disabled:opacity-40" style={{ backgroundImage: "linear-gradient(135deg, #0ea977, #12896a)" }} onClick={() => void submit()}><Send className="size-3.5" /></button>
+                    <button type="button" aria-label="提交快捷生图" title="生成 (Ctrl+Enter)" disabled={!canSubmit || submitting} className="grid size-7 shrink-0 place-items-center rounded-xl text-white shadow-sm transition hover:opacity-95 disabled:opacity-40" style={{ backgroundImage: "linear-gradient(135deg, #0ea977, #12896a)" }} onClick={() => void submit()}><Send className="size-3.5" /></button>
                 </div>
             </div>
             {historyOpen && <div data-canvas-overlay data-canvas-no-zoom data-canvas-shortcuts-ignore aria-label="快捷生图历史提示词" className="bf-spring-pop absolute bottom-full left-0 z-10 mb-2 w-full rounded-2xl border p-2" style={{ ...canvasGlass(theme), backgroundColor: theme.toolbar.panel, color: theme.node.text }}>

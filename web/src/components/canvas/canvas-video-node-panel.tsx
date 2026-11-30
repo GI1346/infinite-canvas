@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ArrowLeftRight, ChevronDown, ChevronUp, Film, ImagePlus, LoaderCircle, Maximize2, Play, Sparkles, Square, Users, Video as VideoIcon, Volume2, VolumeX, X } from "lucide-react";
 import { Popover } from "radix-ui";
 import { useTranslation } from "react-i18next";
@@ -18,7 +18,7 @@ import type { GalleryImage } from "@/pages/gallery/gallery-data";
 import { CanvasGenerationEditorModal, composerInputSurface, expandedComposerInputSurface } from "./canvas-generation-editor-modal";
 import { AspectRatioPicker } from "./canvas-aspect-ratio-picker";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
-import { CanvasPromptChipInput } from "./canvas-prompt-chip-input";
+import { CanvasPromptChipInput, type PromptChipInputHandle } from "./canvas-prompt-chip-input";
 import { VideoCharacterLibraryModal, VideoMovementLibraryModal, VideoPresetPromptsModal } from "./canvas-video-modals";
 
 type Props = {
@@ -71,6 +71,12 @@ export function CanvasVideoNodePanel({
     const [characterModalOpen, setCharacterModalOpen] = useState(false);
     const [movementModalOpen, setMovementModalOpen] = useState(false);
     const [presetModalOpen, setPresetModalOpen] = useState(false);
+    const normalInputRef = useRef<PromptChipInputHandle>(null);
+    const expandedInputRef = useRef<PromptChipInputHandle>(null);
+    const quickMentionIn = (large: boolean, refNode: CanvasNodeData) => {
+        const ref = mentionReferences.find((item) => item.active && item.nodeId === refNode.id);
+        if (ref) (large ? expandedInputRef : normalInputRef).current?.insertReference(ref.label);
+    };
 
     useEffect(() => {
         setPrompt(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
@@ -351,8 +357,8 @@ export function CanvasVideoNodePanel({
                         </div>
                     ) : orderedImageNodes.length > 0 || nonImageMediaCount > 0 ? (
                         <>
-                            {imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} />}
-                            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} />
+                            {imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />}
+                            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
                         </>
                     ) : (
                         <button
@@ -370,6 +376,7 @@ export function CanvasVideoNodePanel({
                     {/* 提示词与运镜快捷词 */}
                     <div className={`flex min-w-0 flex-col gap-1.5 ${large ? "min-h-0 flex-1" : ""}`}>
                         <CanvasPromptChipInput
+                            inputRef={large ? expandedInputRef : normalInputRef}
                             value={prompt}
                             references={mentionReferences}
                             ariaLabel="生成配置提示词"

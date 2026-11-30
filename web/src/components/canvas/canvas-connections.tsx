@@ -15,6 +15,7 @@ export const ConnectionPath = memo(function ConnectionPath({
     to,
     active,
     highlighted,
+    justConnected = false,
     onSelect,
     onContextMenu,
 }: {
@@ -23,6 +24,7 @@ export const ConnectionPath = memo(function ConnectionPath({
     to: CanvasNodeData;
     active: boolean;
     highlighted?: boolean;
+    justConnected?: boolean;
     onSelect: (connectionId: string) => void;
     onContextMenu?: (event: ReactMouseEvent<SVGPathElement>, connectionId: string) => void;
 }) {
@@ -50,12 +52,24 @@ export const ConnectionPath = memo(function ConnectionPath({
             />
             <path
                 d={pathD}
-                stroke={active || highlighted ? theme.node.connectionHighlight : theme.node.muted}
-                strokeWidth={active ? 3 : 2}
-                strokeOpacity={active || highlighted ? 1 : 0.82}
+                stroke={active || highlighted || justConnected ? theme.node.connectionHighlight : theme.node.muted}
+                strokeWidth={active || justConnected ? 3 : 2}
+                strokeOpacity={active || highlighted || justConnected ? 1 : 0.82}
                 fill="none"
                 style={{ pointerEvents: "none" }}
             />
+            {justConnected ? (
+                <path
+                    pathLength={100}
+                    d={pathD}
+                    stroke="#7efcd0"
+                    strokeWidth={3.4}
+                    strokeLinecap="round"
+                    fill="none"
+                    className="bf-wire-flow"
+                    style={{ pointerEvents: "none" }}
+                />
+            ) : null}
         </g>
     );
 });
@@ -71,7 +85,7 @@ export function ActiveConnectionPath({ node, handle, mouseWorld, target, batchSn
     if (handle.batchPointer) {
         const x = node.position.x + node.width, y = node.position.y + node.height / 2;
         const end = batchSnap || mouseWorld, bend = Math.max(Math.abs(end.x - x) * 0.5, 50);
-        return <path data-connection-preview={node.id} d={curvePath([{ x, y }, { x: x + bend, y }, { x: end.x - bend, y: end.y }, end])} stroke="#37d39b" strokeWidth={2} strokeDasharray={batchSnap ? undefined : "6 4"} vectorEffect="non-scaling-stroke" fill="none" />;
+        return <path data-connection-preview={node.id} d={curvePath([{ x, y }, { x: x + bend, y }, { x: end.x - bend, y: end.y }, end])} stroke="#37d39b" strokeWidth={batchSnap ? 2.5 : 2} strokeDasharray={batchSnap ? undefined : "6 4"} vectorEffect="non-scaling-stroke" fill="none" style={batchSnap ? { filter: "drop-shadow(0 0 4px rgba(55,211,155,0.55))" } : undefined} />;
     }
     const startX = handle.handleType === "source" ? node.position.x + node.width : mouseWorld.x;
     const startY = handle.handleType === "source" ? node.position.y + node.height / 2 : mouseWorld.y;
@@ -93,5 +107,5 @@ export function ActiveConnectionPath({ node, handle, mouseWorld, target, batchSn
     const patchTarget = handle.handleType === "source" ? target?.type === LOCAL_FUSION_NODE_TYPE && fusionPort === FUSION_PATCH_PORT : node.type === LOCAL_FUSION_NODE_TYPE && handle.portId === FUSION_PATCH_PORT;
     const pathD = `M ${snappedStartX} ${snappedStartY} C ${snappedStartX + distance * 0.5} ${snappedStartY}, ${snappedEndX + (patchTarget ? 1 : -1) * distance * 0.5} ${snappedEndY}, ${snappedEndX} ${snappedEndY}`;
 
-    return <path data-connection-preview={node.id} d={pathD} stroke={theme.node.connectionHighlight} strokeWidth="2" fill="none" style={{ pointerEvents: "none" }} />;
+    return <path data-connection-preview={node.id} d={pathD} stroke={theme.node.connectionHighlight} strokeWidth={target ? 2.5 : 2} fill="none" style={{ pointerEvents: "none", ...(target ? { filter: "drop-shadow(0 0 4px rgba(55,211,155,0.55))" } : {}) }} />;
 }

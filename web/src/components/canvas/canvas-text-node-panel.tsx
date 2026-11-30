@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Maximize2, Minimize2, Play, Plus, Sparkles, Square } from "lucide-react";
 import { Popover } from "radix-ui";
 import { ConfigProvider } from "antd";
@@ -11,7 +11,7 @@ import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type Rea
 import { useThemeStore } from "@/stores/use-theme-store";
 import { stopWorkflowControlDrag } from "./workflow-node-interactions";
 import { CapsuleSlider } from "./canvas-capsule-slider";
-import { CanvasConfigComposer } from "./canvas-config-composer";
+import { CanvasConfigComposer, type ConfigComposerHandle } from "./canvas-config-composer";
 import { ParameterMenu } from "./canvas-config-node-panel";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 import { CanvasGenerationEditorModal } from "./canvas-generation-editor-modal";
@@ -128,8 +128,11 @@ export function CanvasTextNodePanel({
     const headerBtnClass = "inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium transition hover:brightness-110 disabled:pointer-events-none disabled:opacity-40";
     const iconAction = "grid size-7 shrink-0 place-items-center rounded-lg hover:opacity-70";
 
+    const normalComposerRef = useRef<ConfigComposerHandle>(null);
+    const expandedComposerRef = useRef<ConfigComposerHandle>(null);
     const renderEditor = (large: boolean) => (
         <CanvasConfigComposer
+            composerRef={large ? expandedComposerRef : normalComposerRef}
             nodeId={node.id}
             nodes={nodes}
             inputs={inputs}
@@ -283,7 +286,7 @@ export function CanvasTextNodePanel({
 
             {(large || !collapsed) && (
                 <>
-                    {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} /> : null}
+                    {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
                     <div data-canvas-no-zoom className={large ? "min-h-0 min-w-0 flex-1" : "min-w-0"} onMouseDown={stopWorkflowControlDrag}>
                         {renderEditor(large)}
                     </div>

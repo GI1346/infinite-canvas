@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowUp, LoaderCircle, Maximize2, Play, Square } from "lucide-react";
 import { Button, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
@@ -12,7 +12,7 @@ import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
-import { CanvasPromptChipInput } from "./canvas-prompt-chip-input";
+import { CanvasPromptChipInput, type PromptChipInputHandle } from "./canvas-prompt-chip-input";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasVideoNodePanel } from "./canvas-video-node-panel";
 import { VideoPresetPromptsModal } from "./canvas-video-modals";
@@ -105,6 +105,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
         onConfigChange(node.id, patch);
     };
 
+    const normalInputRef = useRef<PromptChipInputHandle>(null);
+    const expandedInputRef = useRef<PromptChipInputHandle>(null);
+    const quickMentionIn = (large: boolean, refNode: CanvasNodeData) => {
+        const ref = mentionReferences.find((item) => item.active && item.nodeId === refNode.id);
+        if (ref) (large ? expandedInputRef : normalInputRef).current?.insertReference(ref.label);
+    };
     const openExpandedEditor = () => {
         setExpanded(true);
     };
@@ -120,9 +126,10 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
         >
             {mediaPanel && <GenerationReferenceHeader theme={theme} count={imageNumbers.size} expanded={large} collapsed={collapsed} onSelect={onStartReferenceSelection ? selectReferences : undefined} onAddImage={onAddImageReference ? (image) => onAddImageReference(node.id, image) : undefined} onOpenPresets={() => setPresetModalOpen(true)} onExpand={openExpandedEditor} onCollapse={() => setCollapsed((previous) => !previous)} onClose={close} />}
             {(large || !collapsed) && <>
-            {mediaPanel && imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} />}
-            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages={mediaPanel} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={mediaPanel ? undefined : onStartReferenceSelection} />
+            {mediaPanel && imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />}
+            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages={mediaPanel} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={mediaPanel ? undefined : onStartReferenceSelection} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
             <CanvasPromptChipInput
+                inputRef={large ? expandedInputRef : normalInputRef}
                 value={prompt}
                 references={mentionReferences}
                 ariaLabel="生成配置提示词"
@@ -198,8 +205,9 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
         {mediaPanel ? <CanvasGenerationEditorModal open={expanded} onClose={close}>{renderPanel(true)}</CanvasGenerationEditorModal> :
             <Modal title={t("canvas.promptPanel.editorTitle")} open={expanded} centered width={760} footer={null} onCancel={() => setExpanded(false)} destroyOnHidden>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
-                    <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
+                    <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} onQuickMention={(refNode) => quickMentionIn(true, refNode)} />
                     <CanvasPromptChipInput
+                        inputRef={expandedInputRef}
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}

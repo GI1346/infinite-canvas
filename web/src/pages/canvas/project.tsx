@@ -914,6 +914,19 @@ function InfiniteCanvasPage() {
 
     const hideNodeToolbar = useCallback(() => {}, []);
 
+    const [recentWireSnap, setRecentWireSnap] = useState<{ targetNodeId: string; connectionIds: string[]; nonce: number } | null>(null);
+    const wireSnapTimerRef = useRef<number | null>(null);
+    const triggerWireSnap = useCallback((targetNodeId: string, connectionIds: string[]) => {
+        if (!connectionIds.length) return;
+        if (wireSnapTimerRef.current) window.clearTimeout(wireSnapTimerRef.current);
+        setRecentWireSnap({ targetNodeId, connectionIds, nonce: Date.now() });
+        wireSnapTimerRef.current = window.setTimeout(() => {
+            wireSnapTimerRef.current = null;
+            setRecentWireSnap(null);
+        }, 620);
+    }, []);
+    useEffect(() => () => { if (wireSnapTimerRef.current) window.clearTimeout(wireSnapTimerRef.current); }, []);
+
     const connectNodes = useCallback(
         (current: ConnectionHandle, targetNodeId: string, clientX: number, clientY: number) => {
             const sourceIds = connectionDragNodeIds(current);
@@ -944,10 +957,13 @@ function InfiniteCanvasPage() {
                 if (!added.length) { message.info({ ...batchWireMessage, content: "这些连线已经存在" }); return; }
                 const retained = recipeTarget ? project.connections.filter((edge) => !added.some((next) => edge.toNodeId === recipeTarget.id && edge.toPort === next.toPort)) : project.connections;
                 commitGraphGesture(project, project.nodes, [...retained, ...added]);
+                triggerWireSnap(added[0].toNodeId, added.map((edge) => edge.id));
                 message.success({ ...batchWireMessage, content: `已批量接入 ${added.length} 条连线` });
                 setContextMenu(null);
                 return;
             }
+            const addedSingle = additions.filter((next) => !connectionsRef.current.some((conn) => conn.fromNodeId === next.fromNodeId && conn.toNodeId === next.toNodeId && conn.toPort === next.toPort));
+            if (addedSingle.length) triggerWireSnap(addedSingle[0].toNodeId, addedSingle.map((edge) => edge.id));
             setConnections((prev) => {
                 const added = additions.filter((next) => !prev.some((conn) => conn.fromNodeId === next.fromNodeId && conn.toNodeId === next.toNodeId && conn.toPort === next.toPort));
                 const retained = recipeTarget ? prev.filter((edge) => !added.some((next) => edge.toNodeId === recipeTarget.id && edge.toPort === next.toPort)) : prev;
@@ -955,7 +971,7 @@ function InfiniteCanvasPage() {
             });
             setContextMenu(null);
         },
-        [commitGraphGesture, message, projectId, screenToCanvas, t],
+        [commitGraphGesture, message, projectId, screenToCanvas, t, triggerWireSnap],
     );
 
     const createConnectedNode = useCallback(
@@ -988,7 +1004,7 @@ function InfiniteCanvasPage() {
             }
             setSelectedNodeIds(new Set([newNode.id]));
             setSelectedConnectionId(null);
-            if (getNodeDefinition(type)?.Panel || type === CanvasNodeType.Image) setDialogNodeId(newNode.id);
+            if (getNodeDefinition(type)?.Panel || type === CanvasNodeType.Image || type === CanvasNodeType.Text) setDialogNodeId(newNode.id);
             setPendingConnectionCreate(null);
             setConnecting(null);
         },
@@ -3954,8 +3970,17 @@ function InfiniteCanvasPage() {
         });
     }, [changeQuickDockOpen, message]);
     const handleQuickDockGenerate = useCallback(async (payload: QuickDockSubmission) => {
-        if (!payload.prompt.trim()) return;
         const page = generationProjectRef.current;
+        const readTextFallback = (list: CanvasNodeData[]) =>
+            list
+                .filter((node) => node.type === CanvasNodeType.Text)
+                .map((node) => (node.metadata?.content || node.metadata?.composerContent || node.metadata?.prompt || "").trim())
+                .filter(Boolean)
+                .join("\n");
+        const initialProject = useCanvasStore.getState().openProject(page.id);
+        const initialById = new Map((initialProject?.nodes || []).map((node) => [node.id, node]));
+        const initialSources = payload.sourceNodeIds.map((id) => initialById.get(id)).filter((node): node is CanvasNodeData => Boolean(node && isQuickDockSource(node)));
+        if (!payload.prompt.trim() && !readTextFallback(initialSources)) return;
         if (!payload.model || !isAiConfigReady(effectiveConfig, payload.model)) { openConfigDialog(true); return; }
         const uploads = await Promise.all(payload.extraUploads.map(async ({ name, url }) => ({ name, image: await uploadImage(url) })));
         if (!page.alive || generationProjectRef.current !== page) return;
@@ -3963,6 +3988,8 @@ function InfiniteCanvasPage() {
         if (!project) return;
         const byId = new Map(project.nodes.map((node) => [node.id, node]));
         const sources = payload.sourceNodeIds.map((id) => byId.get(id)).filter((node): node is CanvasNodeData => Boolean(node && isQuickDockSource(node)));
+        const fallbackText = readTextFallback(sources);
+        if (!payload.prompt.trim() && !fallbackText) return;
         const center = getCanvasCenter(), size = computeMediaSize(payload.resolution, payload.aspectRatio);
         const { width, height } = configNodeSize(size);
         const count = getGenerationCount(String(payload.count)), columns = Math.min(4, count), rows = Math.ceil(count / columns);
@@ -3975,8 +4002,9 @@ function InfiniteCanvasPage() {
         }
         const sourceNodeIds = [...sources, ...uploadedNodes].map(({ id }) => id);
         const originId = nanoid();
+        const titleText = (payload.prompt.trim() || fallbackText).slice(0, 32) || "生成图片";
         const targets = Array.from({ length: count }, (_, i): CanvasNodeData => ({
-            id: i === 0 ? originId : nanoid(), type: CanvasNodeType.Image, title: payload.prompt.slice(0, 32), width, height,
+            id: i === 0 ? originId : nanoid(), type: CanvasNodeType.Image, title: titleText, width, height,
             position: { x: lowestLeft + (i % 4) * (width + 24), y: y + Math.floor(i / 4) * (height + 48) },
             metadata: { ...newGenerationMetadata(effectiveConfig), status: "idle", generationMode: "image", composerContent: payload.prompt, model: payload.model, size, imageAspectRatio: payload.aspectRatio, imageResolution: payload.resolution, quality: payload.quality, count: 1, referenceNodeOrder: sourceNodeIds, generationOriginId: originId, generationSlot: i },
         }));
@@ -4580,6 +4608,7 @@ function InfiniteCanvasPage() {
                                 to={to}
                                 active={selectedConnectionId === connection.id}
                                 highlighted={!selectedConnectionId && (selectedNodeIds.has(connection.fromNodeId) || selectedNodeIds.has(connection.toNodeId))}
+                                justConnected={Boolean(recentWireSnap?.connectionIds.includes(connection.id))}
                                 onSelect={handleConnectionSelect}
                                 onContextMenu={handleConnectionContextMenu}
                             />
@@ -4596,6 +4625,7 @@ function InfiniteCanvasPage() {
                             scale={viewport.k}
                             isSelected={selectedNodeIds.has(node.id)}
                             isConnectionTarget={connectionTargetNodeId === node.id}
+                            justConnectedNonce={recentWireSnap?.targetNodeId === node.id ? recentWireSnap.nonce : 0}
                             isConnecting={Boolean(connectingParams)}
                             referenceSelectionState={!referencePickerNodeId ? undefined : node.id === referencePickerNodeId ? "target" : referenceConnectedNodeIds.has(node.id) || !isCanvasReferenceNode(node, nodes) ? "disabled" : "available"}
                             showPanel={shouldShowNodePanel(node, { selected: selectedNodeIds.has(node.id), selectedCount: selectedNodeIds.size, dialogNodeId, blocked: Boolean(selectionBox) || isNodeResizing || isNodeDragging || Boolean(getNodeDefinition(node.type)?.hidePanel) })}
@@ -4705,6 +4735,7 @@ function InfiniteCanvasPage() {
                     <CanvasSelectionToolbar
                         nodes={selectedNodes}
                         viewport={viewport}
+                        viewportSize={size}
                         showToolbar={!isNodeDragging && !isNodeResizing && !connectingParams && !referencePickerNodeId}
                         boundsRef={selectionBoundsRef}
                         wireSources={batchSources.length}

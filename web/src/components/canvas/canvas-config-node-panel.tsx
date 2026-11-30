@@ -1,5 +1,5 @@
 import { imageQualityForModel, imageQualityOptions } from "@/lib/image-quality";
-import { useMemo, useState, type ReactNode } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { ChevronDown, Minimize2, Play, Square } from "lucide-react";
 import { Popover } from "radix-ui";
 import { ConfigProvider } from "antd";
@@ -13,7 +13,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { stopWorkflowControlDrag } from "./workflow-node-interactions";
 import { AspectRatioPicker } from "./canvas-aspect-ratio-picker";
 import { CapsuleSlider } from "./canvas-capsule-slider";
-import { CanvasConfigComposer } from "./canvas-config-composer";
+import { CanvasConfigComposer, type ConfigComposerHandle } from "./canvas-config-composer";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 import { CanvasGenerationEditorModal, GenerationReferenceHeader } from "./canvas-generation-editor-modal";
 import { CanvasReferenceImagePicker } from "./canvas-reference-image-picker";
@@ -75,14 +75,16 @@ export function CanvasConfigNodePanel({ node, nodes, inputs, connectedNodes, isR
         if (large) close();
         onGenerate(node.id, large);
     };
+    const normalComposerRef = useRef<ConfigComposerHandle>(null);
+    const expandedComposerRef = useRef<ConfigComposerHandle>(null);
     const selectReferences = () => { close(); onStartReferenceSelection(node.id); };
-    const editor = (large: boolean) => <CanvasConfigComposer nodeId={node.id} nodes={nodes} inputs={inputs} connectedNodes={connectedNodes} imageNumbers={imageNumbers} value={value} embedded compact={!large} expanded={large} fontSize={large ? 16 : 12} onChange={(composerContent) => patch({ composerContent })} onRun={isRunning || (!value.trim() && !inputs.length) ? undefined : () => submit(large)} onClose={close} onDisconnectReference={onDisconnectReference} onAddImageReference={onAddImageReference} onStartReferenceSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection(nodeId); }} onReorderReferences={reorderReferences} />;
+    const editor = (large: boolean) => <CanvasConfigComposer composerRef={large ? expandedComposerRef : normalComposerRef} nodeId={node.id} nodes={nodes} inputs={inputs} connectedNodes={connectedNodes} imageNumbers={imageNumbers} value={value} embedded compact={!large} expanded={large} fontSize={large ? 16 : 12} onChange={(composerContent) => patch({ composerContent })} onRun={isRunning || (!value.trim() && !inputs.length) ? undefined : () => submit(large)} onClose={close} onDisconnectReference={onDisconnectReference} onAddImageReference={onAddImageReference} onStartReferenceSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection(nodeId); }} onReorderReferences={reorderReferences} />;
     const badge = { background: theme.accent.soft, color: theme.toolbar.activeText };
     const renderPanel = (large: boolean) => <div data-config-island className={`flex w-full min-w-0 flex-col gap-2 rounded-[20px] border p-2.5 text-sm ${large ? "h-[min(72dvh,760px)]" : ""}`}
         data-expanded={large || undefined} inert={!large && expanded} style={{ ...(large ? { borderColor: theme.glass.border } : { ...canvasGlass(theme), backgroundImage: "none" }), color: theme.node.text }}>
         <GenerationReferenceHeader theme={theme} count={imageNumbers.size} expanded={large} collapsed={collapsed} onSelect={selectReferences} onAddImage={(image) => onAddImageReference(node.id, image)} onOpenPresets={() => setPresetModalOpen(true)} onExpand={() => setExpanded(true)} onCollapse={() => setCollapsed((previous) => !previous)} onClose={close} />
         {(large || !collapsed) && <>
-        {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} /> : null}
+        {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
         <div data-canvas-no-zoom className={large ? "min-h-0 min-w-0 flex-1" : "min-w-0"} onMouseDown={stopWorkflowControlDrag}>{editor(large)}</div>
         <div data-canvas-no-zoom className="relative z-20 shrink-0 border-t pt-2" style={{ borderColor: theme.node.stroke }} onMouseDown={stopWorkflowControlDrag}>
             <div data-config-dock className="flex min-w-0 flex-wrap items-center gap-1.5">

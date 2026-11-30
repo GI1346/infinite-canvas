@@ -1,5 +1,5 @@
 import { useAddImagesToHarness } from "@/services/api/deepseek-harness";
-import type { MouseEventHandler, PointerEvent, ReactNode, Ref } from "react";
+import { useLayoutEffect, useRef, useState, type MouseEventHandler, type PointerEvent, type ReactNode, type Ref } from "react";
 import { BookmarkPlus, Columns3, Download, Grid2X2, Group, PackagePlus, Plus, Rows3, Ungroup, Workflow } from "lucide-react";
 import { Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
@@ -10,10 +10,14 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData, type ViewportTransform } from "@/types/canvas";
 
 export const SELECTION_PAD = 14;
+const TOOLBAR_SAFE_TOP = 72;
+const TOOLBAR_EDGE_PAD = 16;
+const TOOLBAR_GAP = 12;
+
 export function CanvasSelectionToolbar({
-    nodes, viewport, showToolbar, boundsRef, wireSources, onStartBatchWire, canGroup, canUngroup, onGroup, onUngroup, onArrange, onSaveAssets, onSaveToResources, onDownload, downloading = false,
+    nodes, viewport, viewportSize, showToolbar, boundsRef, wireSources, onStartBatchWire, canGroup, canUngroup, onGroup, onUngroup, onArrange, onSaveAssets, onSaveToResources, onDownload, downloading = false,
 }: {
-    nodes: CanvasNodeData[]; viewport: ViewportTransform; showToolbar: boolean;
+    nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize?: { width: number; height: number }; showToolbar: boolean;
     boundsRef?: Ref<HTMLDivElement>; wireSources?: number; onStartBatchWire?: (event: PointerEvent<HTMLButtonElement>) => void;
     canGroup: boolean; canUngroup: boolean; onGroup: () => void; onUngroup: () => void;
     onArrange: (mode: SelectionLayout) => void; onSaveAssets: () => void; onSaveToResources: () => void;
@@ -22,6 +26,21 @@ export function CanvasSelectionToolbar({
     const { t } = useTranslation();
     const addToHarness = useAddImagesToHarness();
     const theme = canvasThemes[useThemeStore(state => state.theme)];
+    const toolbarRef = useRef<HTMLDivElement>(null);
+    const [toolbarSize, setToolbarSize] = useState({ width: 480, height: 44 });
+    useLayoutEffect(() => {
+        const el = toolbarRef.current;
+        if (!el || !showToolbar || nodes.length < 2) return;
+        const measure = () => {
+            const width = el.offsetWidth || 480;
+            const height = el.offsetHeight || 44;
+            setToolbarSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+        };
+        measure();
+        const observer = new ResizeObserver(measure);
+        observer.observe(el);
+        return () => observer.disconnect();
+    }, [showToolbar, nodes.length, canGroup, canUngroup, downloading]);
     if (nodes.length < 2) return null;
     const arrange = (mode: SelectionLayout): MouseEventHandler<HTMLButtonElement> => (event) => {
         onArrange(mode);
@@ -29,6 +48,14 @@ export function CanvasSelectionToolbar({
     };
     const bounds = nodeBounds(nodes), left = viewport.x + bounds.left * viewport.k - SELECTION_PAD, top = viewport.y + bounds.top * viewport.k - SELECTION_PAD;
     const width = (bounds.right - bounds.left) * viewport.k + SELECTION_PAD * 2, height = (bounds.bottom - bounds.top) * viewport.k + SELECTION_PAD * 2;
+    const rawToolbarTop = top - TOOLBAR_GAP - toolbarSize.height;
+    const toolbarTop = viewportSize?.height
+        ? Math.min(Math.max(TOOLBAR_SAFE_TOP, rawToolbarTop), Math.max(TOOLBAR_SAFE_TOP, viewportSize.height - toolbarSize.height - TOOLBAR_EDGE_PAD))
+        : Math.max(TOOLBAR_SAFE_TOP, rawToolbarTop);
+    const rawToolbarLeft = left + width / 2 - toolbarSize.width / 2;
+    const toolbarLeft = viewportSize?.width
+        ? Math.min(Math.max(TOOLBAR_EDGE_PAD, rawToolbarLeft), Math.max(TOOLBAR_EDGE_PAD, viewportSize.width - toolbarSize.width - TOOLBAR_EDGE_PAD))
+        : Math.max(TOOLBAR_EDGE_PAD, rawToolbarLeft);
     return <>
         <div ref={boundsRef} data-selection-bounds className="pointer-events-none absolute z-[65]" style={{ left, top, width, height }}>
             <svg className="absolute inset-0 overflow-visible" width="100%" height="100%">
@@ -40,7 +67,7 @@ export function CanvasSelectionToolbar({
                 <Plus className="size-4" /><span className="absolute -right-1 -top-1 grid min-w-4 place-items-center rounded-full px-0.5 font-mono text-[10px]" style={{ background: theme.accent.base, color: theme.node.panel }}>{wireSources}</span>
             </button>}
         </div>
-        {showToolbar && <div data-canvas-overlay data-canvas-no-zoom data-selection-toolbar className="bf-canvas-glass absolute bottom-[calc(var(--canvas-quick-dock-height,0px)+24px)] left-1/2 z-[59] flex max-w-[calc(100%_-_32px)] -translate-x-1/2 items-center gap-1.5 overflow-x-auto rounded-2xl border px-2.5 py-1.5 text-xs" style={{ ...canvasGlass(theme), color: theme.node.text }}
+        {showToolbar && <div ref={toolbarRef} data-canvas-overlay data-canvas-no-zoom data-selection-toolbar className="bf-canvas-glass absolute z-[66] flex max-w-[calc(100%_-_32px)] items-center gap-1.5 overflow-x-auto rounded-2xl border px-2.5 py-1.5 text-xs" style={{ ...canvasGlass(theme), color: theme.node.text, left: toolbarLeft, top: toolbarTop }}
             onMouseDown={event => event.stopPropagation()} onPointerDown={event => event.stopPropagation()}>
             <span className="shrink-0 whitespace-nowrap rounded-lg px-2 py-1 font-mono text-[11px] font-semibold" style={{ background: theme.accent.soft, color: theme.accent.base }}>已选 {nodes.length} 项</span>
             <div className="flex shrink-0 items-center gap-0.5 rounded-xl p-0.5" style={{ background: theme.glass.inset }}>

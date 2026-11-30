@@ -52,8 +52,8 @@ export function ConnectionCreateMenu({
             </div>
             <div className="grid gap-0.5">
                 <ConnectionCreateOption theme={theme} icon={<ImageIcon className="size-4" />} title={batch ? "图片生成" : "生成节点"} description="连上提示词/参考图，生成结果直接落在这个节点" onClick={() => onCreate(CanvasNodeType.Image)} />
-                {batch ? <ConnectionCreateOption theme={theme} icon={<Video className="size-4" />} title="视频生成" description="用提示词和参考素材生成视频" onClick={() => onCreate(CanvasNodeType.Video)} /> : <ConnectionCreateOption theme={theme} icon={<FileText className="size-4" />} title="文本" description="输入编辑文字，支持多图分析与表格拆解" onClick={() => onCreate(CanvasNodeType.Text)} />}
-                {!batch && <ConnectionCreateOption theme={theme} icon={<Video className="size-4" />} title="视频生成" description="首尾帧、多图参考、角色库与运镜生视频" onClick={() => onCreate(CanvasNodeType.Video)} />}
+                <ConnectionCreateOption theme={theme} icon={<Video className="size-4" />} title="视频生成" description={batch ? "用提示词和参考素材生成视频" : "首尾帧、多图参考、角色库与运镜生视频"} onClick={() => onCreate(CanvasNodeType.Video)} />
+                <ConnectionCreateOption theme={theme} icon={<FileText className="size-4" />} title="文本" description="输入编辑文字，支持多图分析与表格拆解" onClick={() => onCreate(CanvasNodeType.Text)} />
                 {!batch && <ConnectionCreateOption theme={theme} icon={<Clapperboard className="size-4" />} title="导演台" description="3D 空间搭建站位、姿势与多机位截图" onClick={() => onCreate(DIRECTOR_NODE_TYPE)} />}
                 <ConnectionCreateOption theme={theme} icon={<Table2 className="size-4" />} title="多维表格" description="图片与文本按输入列逐行组合" onClick={() => onCreate("dxos:table")} />
                 {!batch && <ConnectionCreateOption theme={theme} icon={<Blend className="size-4" />} title="融合节点" description="将局部修改融合回原图" onClick={() => onCreate("blinkflow:fusion")} />}

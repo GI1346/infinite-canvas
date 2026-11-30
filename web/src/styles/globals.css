@@ -793,10 +793,41 @@ html.dark {
   width: 268px;
 }
 
+/* 7. Wire Snap Hover Tilt, Elastic Landing Bounce, Port Ripple & Wire Flow Pulse */
+.bf-wire-target-hover {
+  transform: scale(1.03) rotate(-1.2deg);
+  transition: transform 0.16s var(--bf-spring), box-shadow 0.16s ease, border-color 0.16s ease;
+}
+@keyframes bfWireSnapBounce {
+  0% { transform: scale(1.035) rotate(-1.3deg); box-shadow: 0 0 0 2px #37d39b, 0 0 26px rgba(55, 211, 155, 0.42); }
+  45% { transform: scale(0.975) rotate(0.5deg); box-shadow: 0 0 0 3px #37d39b, 0 0 32px rgba(55, 211, 155, 0.5); }
+  75% { transform: scale(1.012) rotate(-0.15deg); box-shadow: 0 0 0 2px rgba(55, 211, 155, 0.45), 0 0 14px rgba(55, 211, 155, 0.2); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+.bf-wire-snap-bounce {
+  animation: bfWireSnapBounce 0.52s var(--bf-spring) both;
+}
+@keyframes bfPortRipple {
+  0% { transform: translate(-50%, -50%) scale(0.5); opacity: 0.95; }
+  100% { transform: translate(-50%, -50%) scale(3.2); opacity: 0; }
+}
+.bf-port-ripple {
+  animation: bfPortRipple 0.56s ease-out forwards;
+}
+@keyframes bfWireFlow {
+  0% { stroke-dashoffset: 100; opacity: 1; }
+  75% { opacity: 1; }
+  100% { stroke-dashoffset: -24; opacity: 0; }
+}
+.bf-wire-flow {
+  stroke-dasharray: 24 100;
+  animation: bfWireFlow 0.56s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .bf-morph-drawer, .bf-mag-btn, .bf-spring-search, .bf-nav-indicator { transition: none; }
-  .bf-spring-pop, .bf-digit-roll, .bf-goo-dot { animation: none; }
-  .bf-mag-btn:hover, .bf-mag-btn:active { transform: none; }
+  .bf-morph-drawer, .bf-mag-btn, .bf-spring-search, .bf-nav-indicator, .bf-wire-target-hover { transition: none; }
+  .bf-spring-pop, .bf-digit-roll, .bf-goo-dot, .bf-wire-snap-bounce, .bf-port-ripple, .bf-wire-flow { animation: none; }
+  .bf-mag-btn:hover, .bf-mag-btn:active, .bf-wire-target-hover { transform: none; }
 }
 
 @media (prefers-reduced-motion: no-preference) {

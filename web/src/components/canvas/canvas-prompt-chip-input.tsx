@@ -393,6 +393,13 @@ function ReferencePreview({ reference }: { reference: CanvasResourceReference })
     );
 }
 
+function truncateChipTitle(value: string, maxChars = 5) {
+    const clean = value.trim();
+    if (!clean) return "";
+    const chars = Array.from(clean);
+    return chars.length > maxChars ? `${chars.slice(0, maxChars).join("")}...` : clean;
+}
+
 function createReferenceChip(reference: CanvasResourceReference, theme: (typeof canvasThemes)[keyof typeof canvasThemes], onImagePreview: (url: string) => void, showTitle = false) {
     const wrapper = document.createElement("span");
     wrapper.contentEditable = "false";
@@ -403,27 +410,34 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
         image.src = reference.previewUrl;
         image.alt = reference.title;
         image.draggable = false;
-        image.className = showTitle ? "size-[1em] shrink-0 rounded-[2px] object-cover" : "size-6 rounded object-cover";
-        wrapper.className = showTitle ? "mx-px inline-flex h-[1em] items-center gap-[0.15em] whitespace-nowrap align-middle leading-none" : "mx-px inline-flex size-6 items-center justify-center overflow-hidden rounded align-middle";
+        image.className = "size-[1em] shrink-0 rounded-[2px] object-cover";
+        wrapper.className = showTitle
+            ? "mx-px inline-flex h-[1em] items-center gap-[0.15em] whitespace-nowrap align-middle leading-none"
+            : "mx-0.5 inline-flex h-[1.25em] items-center gap-1 whitespace-nowrap rounded px-1 align-middle leading-none";
+        if (!showTitle) {
+            wrapper.style.background = theme.glass.inset;
+            wrapper.style.color = theme.node.text;
+        }
         wrapper.style.borderColor = theme.node.stroke;
         wrapper.appendChild(image);
-        if (showTitle) {
-            const label = document.createElement("span");
-            label.textContent = `@${reference.mentionLabel || reference.title}`;
-            wrapper.appendChild(label);
-        }
+        const label = document.createElement("span");
+        label.className = "leading-none";
+        label.textContent = showTitle ? `@${reference.mentionLabel || reference.title}` : truncateChipTitle(reference.title || reference.label, 5);
+        wrapper.appendChild(label);
         wrapper.addEventListener("click", (event) => {
             event.preventDefault();
             event.stopPropagation();
             onImagePreview(reference.previewUrl || "");
         });
     } else {
-        wrapper.className = "mx-px inline-flex h-6 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle";
-        Object.assign(wrapper.style, { background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text } as CSSProperties);
+        wrapper.className = showTitle
+            ? "mx-px inline-flex h-6 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle"
+            : "mx-0.5 inline-flex h-[1.25em] max-w-40 items-center justify-center overflow-hidden rounded border px-1 leading-none align-middle";
+        Object.assign(wrapper.style, { background: showTitle ? theme.toolbar.panel : theme.glass.inset, borderColor: theme.node.stroke, color: theme.node.text } as CSSProperties);
         wrapper.title = reference.text || reference.title;
         const text = document.createElement("span");
-        text.className = "block truncate";
-        text.textContent = showTitle ? reference.title : reference.kind === "text" ? reference.text || reference.title : reference.label;
+        text.className = "block truncate leading-none";
+        text.textContent = showTitle ? reference.title : truncateChipTitle(reference.title || reference.text || reference.label, 5);
         wrapper.appendChild(text);
     }
     return wrapper;

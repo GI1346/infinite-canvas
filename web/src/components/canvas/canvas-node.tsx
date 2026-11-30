@@ -47,6 +47,7 @@ type CanvasNodeProps = {
     scale: number;
     isSelected: boolean;
     isConnectionTarget: boolean;
+    justConnectedNonce?: number;
     isConnecting: boolean;
     isDragging?: boolean;
     referenceSelectionState?: "target" | "disabled" | "available";
@@ -113,6 +114,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     scale,
     isSelected,
     isConnectionTarget,
+    justConnectedNonce = 0,
     isConnecting,
     isDragging = false,
     referenceSelectionState,
@@ -435,61 +437,78 @@ export const CanvasNode = React.memo(function CanvasNode({
                 else onContextMenu(event, data.id);
             }}
         >
-            {data.type === CanvasNodeType.Text && !isEditingTitle ? null : <div className={`absolute bottom-full left-0 z-[65] mb-1 flex max-w-full items-center gap-1.5 ${isImage || largeTitle ? "" : "rounded-full border border-black/[0.06] bg-white/90 px-2.5 py-0.5 shadow-xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#1c1f26]/90"}`} data-node-title={data.id} style={generationDuration ? { width: data.width, overflow: "hidden" } : isImage || largeTitle ? { width: Math.max(0, data.width - 24), maxWidth: "none", overflow: "hidden" } : undefined} onMouseDown={(event) => {
-                if (referenceSelectionState) {
-                    event.stopPropagation();
-                    if (event.button === 0 && referenceSelectionState === "available") onSelectReference?.(data.id);
-                } else if (isEditingTitle) event.stopPropagation();
-                else onMouseDown(event, data.id);
-            }} onPointerDown={(event) => event.stopPropagation()}>
-                {isEditingTitle && !referenceSelectionState ? (
-                    <input
-                        ref={titleInputRef}
-                        value={titleDraft}
-                        aria-label={isGroup ? "组名称" : "节点名称"}
-                        maxLength={64}
-                        className="h-6 min-w-0 max-w-full flex-1 border-0 border-b border-dashed bg-transparent px-0 text-left text-base font-medium outline-none"
-                        style={{ borderColor: theme.node.muted, color: theme.node.text, fontSize: NODE_TITLE_FONT_SIZE }}
-                        onChange={(event) => setTitleDraft(event.target.value)}
-                        onBlur={finishTitleEditing}
-                        onKeyDown={(event) => {
-                            if (event.key === "Enter") finishTitleEditing();
-                            if (event.key === "Escape") {
-                                setTitleDraft(titleName);
-                                setIsEditingTitle(false);
-                            }
-                        }}
-                    />
-                ) : (
-                    <>
-                    <span className="grid shrink-0 place-items-center [&>svg]:size-full" style={{ width: Math.round(NODE_TITLE_FONT_SIZE * 1.2), height: Math.round(NODE_TITLE_FONT_SIZE * 1.2), color: theme.accent.base }} aria-hidden="true">{getNodeDefinition(data.type)?.icon}</span>
-                    <button
-                        type="button"
-                        className={`block min-w-0 max-w-full truncate ${generationDuration || artboardMetaBadge ? "flex-1" : ""} border-b border-dashed border-transparent px-0 py-0.5 text-left text-base font-medium opacity-75 transition hover:border-current hover:opacity-100`}
-                        style={{ color: theme.node.text, fontSize: NODE_TITLE_FONT_SIZE, ...(isGroup ? { padding: "2px 8px", borderRadius: 7, border: "1px solid " + groupColor, background: "color-mix(in srgb, " + groupColor + " 12%, " + theme.node.panel + ")", opacity: 1 } : {}), ...(isImage || largeTitle || generationDuration || artboardMetaBadge ? { width: generationDuration || artboardMetaBadge ? undefined : "100%", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" } : {}) }}
-                        title={t("canvas.node.renameHint")}
-                        onDoubleClick={(event) => {
+            {data.type === CanvasNodeType.Text && !isEditingTitle ? null : (() => {
+                const titleFontSize = isGroup ? 28 : NODE_TITLE_FONT_SIZE;
+                return <div
+                    className={`absolute bottom-full left-0 z-[65] ${isGroup ? "mb-3 max-w-full rounded-full border border-black/[0.06] bg-white/90 px-4 py-1.5 shadow-xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#1c1f26]/90" : `mb-1 max-w-full ${isImage || largeTitle ? "" : "rounded-full border border-black/[0.06] bg-white/90 px-2.5 py-0.5 shadow-xs backdrop-blur-md dark:border-white/[0.08] dark:bg-[#1c1f26]/90"}`} flex items-center ${isGroup ? "gap-2.5" : "gap-1.5"}`}
+                    data-node-title={data.id}
+                    style={
+                        isGroup
+                            ? { maxWidth: data.width, overflow: "hidden" }
+                            : generationDuration
+                              ? { width: data.width, overflow: "hidden" }
+                              : isImage || largeTitle
+                                ? { width: Math.max(0, data.width - 24), maxWidth: "none", overflow: "hidden" }
+                                : undefined
+                    }
+                    onMouseDown={(event) => {
+                        if (referenceSelectionState) {
                             event.stopPropagation();
-                            if (!referenceSelectionState) setIsEditingTitle(true);
-                        }}
-                    >
-                        {titleName || t("canvas.node.untitled")}
-                    </button>
-                    {artboardMetaBadge && !generationDuration && (
-                        <span
-                            className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums"
-                            style={{ color: theme.node.muted, background: theme.glass.inset }}
+                            if (event.button === 0 && referenceSelectionState === "available") onSelectReference?.(data.id);
+                        } else if (isEditingTitle) event.stopPropagation();
+                        else onMouseDown(event, data.id);
+                    }}
+                    onPointerDown={(event) => event.stopPropagation()}
+                >
+                    {isEditingTitle && !referenceSelectionState ? (
+                        <input
+                            ref={titleInputRef}
+                            value={titleDraft}
+                            aria-label={isGroup ? "组名称" : "节点名称"}
+                            maxLength={64}
+                            className={`${isGroup ? "h-10" : "h-6"} min-w-0 max-w-full flex-1 border-0 border-b border-dashed bg-transparent px-0 text-left text-base font-medium outline-none`}
+                            style={{ borderColor: theme.node.muted, color: theme.node.text, fontSize: titleFontSize }}
+                            onChange={(event) => setTitleDraft(event.target.value)}
+                            onBlur={finishTitleEditing}
+                            onKeyDown={(event) => {
+                                if (event.key === "Enter") finishTitleEditing();
+                                if (event.key === "Escape") {
+                                    setTitleDraft(titleName);
+                                    setIsEditingTitle(false);
+                                }
+                            }}
+                        />
+                    ) : (
+                        <>
+                        <span className="grid shrink-0 place-items-center [&>svg]:size-full" style={{ width: Math.round(titleFontSize * 1.15), height: Math.round(titleFontSize * 1.15), color: theme.accent.base }} aria-hidden="true">{getNodeDefinition(data.type)?.icon}</span>
+                        <button
+                            type="button"
+                            className={`block min-w-0 max-w-full truncate ${generationDuration || artboardMetaBadge ? "flex-1" : ""} border-b border-dashed border-transparent px-0 py-0.5 text-left text-base font-medium opacity-75 transition hover:border-current hover:opacity-100`}
+                            style={{ color: theme.node.text, fontSize: titleFontSize, ...(isGroup ? { padding: "4px 16px", fontWeight: 600, lineHeight: 1.25, borderRadius: 12, border: "2px solid " + groupColor, background: "color-mix(in srgb, " + groupColor + " 12%, " + theme.node.panel + ")", opacity: 1, overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" } : {}), ...(isImage || largeTitle || generationDuration || artboardMetaBadge ? { width: generationDuration || artboardMetaBadge ? undefined : "100%", overflow: "hidden", whiteSpace: "nowrap", textOverflow: "ellipsis" } : {}) }}
+                            title={t("canvas.node.renameHint")}
+                            onDoubleClick={(event) => {
+                                event.stopPropagation();
+                                if (!referenceSelectionState) setIsEditingTitle(true);
+                            }}
                         >
-                            {artboardMetaBadge}
-                        </span>
+                            {titleName || t("canvas.node.untitled")}
+                        </button>
+                        {artboardMetaBadge && !generationDuration && (
+                            <span
+                                className="inline-flex shrink-0 items-center whitespace-nowrap rounded-full px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums"
+                                style={{ color: theme.node.muted, background: theme.glass.inset }}
+                            >
+                                {artboardMetaBadge}
+                            </span>
+                        )}
+                        </>
                     )}
-                    </>
-                )}
-                {generationDuration && <span data-generation-duration title={data.type === CanvasNodeType.Video ? `本次视频生成耗时 ${generationDuration}` : data.type === CanvasNodeType.Image ? `本次生图耗时 ${generationDuration}` : `本次生成耗时 ${generationDuration}`} className="bf-spring-pop inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={{ color: theme.toolbar.activeText, background: theme.accent.soft, borderColor: theme.accent.soft }}><Clock3 size={10} className="shrink-0" />{generationDuration}</span>}
-            </div>}
+                    {generationDuration && <span data-generation-duration title={data.type === CanvasNodeType.Video ? `本次视频生成耗时 ${generationDuration}` : data.type === CanvasNodeType.Image ? `本次生图耗时 ${generationDuration}` : `本次生成耗时 ${generationDuration}`} className="bf-spring-pop inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-full border px-2 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={{ color: theme.toolbar.activeText, background: theme.accent.soft, borderColor: theme.accent.soft }}><Clock3 size={10} className="shrink-0" />{generationDuration}</span>}
+                </div>;
+            })()}
 
             <div
-                className={`relative h-full w-full overflow-visible ${isEmptyArtboard ? "rounded-[14px] border" : "rounded-2xl border-2"}`}
+                className={`relative h-full w-full overflow-visible ${isEmptyArtboard ? "rounded-[14px] border" : "rounded-2xl border-2"} ${isConnectionTarget ? "bf-wire-target-hover" : ""} ${justConnectedNonce ? "bf-wire-snap-bounce" : ""}`}
                 style={{
                     background: isGroup ? "color-mix(in srgb, " + groupColor + " 7%, transparent)" : hasImageContent || hasVideoContent || transparentBg ? "transparent" : data.type === CanvasNodeType.Text ? (theme === canvasThemes.light ? "rgba(255,255,255,.96)" : "color-mix(in srgb, " + theme.node.panel + " 86%, transparent)") : isEmptyArtboard ? (theme === canvasThemes.light ? "#ffffff" : "#1b1d21") : theme.node.fill,
                     borderColor: isActive || isGroupDropTarget ? selectionStroke(theme) : hovered ? `${selectionStroke(theme)}78` : isGroup ? groupColor : hasImageContent || transparentBg ? "transparent" : isEmptyArtboard ? theme.glass.insetBorder : theme.node.stroke,
@@ -572,6 +591,14 @@ export const CanvasNode = React.memo(function CanvasNode({
                     </div>
                 ) : null}
 
+                {justConnectedNonce ? (
+                    <span
+                        key={justConnectedNonce}
+                        aria-hidden="true"
+                        className="bf-port-ripple pointer-events-none absolute left-0 top-1/2 z-[62] size-5 rounded-full border-2"
+                        style={{ borderColor: theme.accent.base }}
+                    />
+                ) : null}
                 {!referenceSelectionState ? <ResizeHandle corner="top-left" onMouseDown={handleResizeMouseDown} /> : null}
                 {!referenceSelectionState ? <ResizeHandle corner="top-right" onMouseDown={handleResizeMouseDown} /> : null}
                 {!referenceSelectionState ? <ResizeHandle corner="bottom-left" onMouseDown={handleResizeMouseDown} /> : null}
