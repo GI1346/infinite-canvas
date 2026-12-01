@@ -91,7 +91,7 @@ export async function executeHarnessCanvasTool(request: HarnessCanvasRequest, si
         const config = useConfigStore.getState().config;
         const selectedImageModel = request.imageModel ?? "";
         const requireImageModel = (model: unknown): string => {
-            if (typeof model !== "string" || !model || !selectableModelsByCapability(useConfigStore.getState().config, "image").includes(model)) throw new Error("所选生图模型或渠道不存在，或不支持图片生成，请重新选择；不会改用默认模型或其他渠道");
+            if (typeof model !== "string" || !model || !selectableModelsByCapability(useConfigStore.getState().config, "image", { includeWeb: false }).includes(model)) throw new Error("所选生图模型或渠道不存在，或不支持图片生成，请重新选择；不会改用默认模型或其他渠道");
             return model;
         };
         const snapshot = context.getSnapshot(), selectedIds = snapshot.selectedNodeIds;
@@ -100,7 +100,7 @@ export async function executeHarnessCanvasTool(request: HarnessCanvasRequest, si
             return { value: {
                 selectedNodeIds: selectedIds,
                 references: assistantGraphSummary({ ...snapshot, nodes: snapshot.nodes.filter((node) => selectedIds.includes(node.id)), connections: [], selectedNodeIds: selectedIds }).nodes.map(({ prompt: _prompt, ...node }) => node),
-                models: (["text", "image", "video", "audio"] as const).flatMap((kind) => selectableModelsByCapability(config, kind).map((id) => ({ id, kind, label: modelOptionLabel(config, id) }))),
+                models: (["text", "image", "video", "audio"] as const).flatMap((kind) => selectableModelsByCapability(config, kind, { includeWeb: false }).map((id) => ({ id, kind, label: modelOptionLabel(config, id) }))),
                 selectedImageModel,
                 defaults: { image: config.imageModel, video: config.videoModel, text: config.textModel, audio: config.audioModel },
                 nodeTypes: listNodeDefinitions().map((node) => ({ type: node.type, name: node.title, description: node.description || "", mode: node.useBuiltinPanel?.mode })),

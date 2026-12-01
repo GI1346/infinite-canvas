@@ -3,6 +3,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { canvasThemes } from "@/lib/canvas-theme";
 import { CanvasNodeBurstLayer } from "./canvas-node-burst-layer";
+import { CanvasNodeDustLayer } from "./canvas-node-dust-layer";
 import { gridMetrics } from "@/lib/canvas/canvas-grid";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { ViewportTransform } from "@/types/canvas";
@@ -370,6 +371,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
                     {children}
                 </div>
             </div>
+            <CanvasNodeDustLayer viewportRef={viewportRef} />
             {overlay}
         </div>
     );

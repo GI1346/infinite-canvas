@@ -9,6 +9,8 @@ import { dataUrlToFile } from "@/lib/image-utils";
 import { buildImageReferencePromptText } from "@/lib/image-reference-prompt";
 import { imageToDataUrl } from "@/services/image-storage";
 import { imageSizePresets, inferMediaScale } from "@/lib/media-size";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { runWebChannelImage, runWebChannelText } from "@/services/web-channels/bridge";
 import type { GenerationStage } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
 
@@ -770,7 +772,11 @@ function parseGeminiImagePayload(payload: GeminiPayload) {
 }
 
 export async function requestGeneration(config: AiConfig, prompt: string, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
+    const selectedModel = config.model || config.imageModel;
+    if (isWebChannelModel(selectedModel)) {
+        return await runWebChannelImage(config, selectedModel, prompt, [], options);
+    }
+    const requestConfig = resolveModelRequestConfig(config, selectedModel);
     const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     if (requestConfig.apiFormat === "gemini") {
         try {
@@ -820,9 +826,13 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         const { compressReferenceImages } = await import("@/lib/canvas/reference-image-compression");
         references = await compressReferenceImages(references, options.imageCompression, options.signal);
     }
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.imageModel);
-    const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
+    const selectedModel = config.model || config.imageModel;
     const requestPrompt = buildImageReferencePromptText(prompt, references);
+    if (isWebChannelModel(selectedModel)) {
+        return await runWebChannelImage(config, selectedModel, requestPrompt, references, options);
+    }
+    const requestConfig = resolveModelRequestConfig(config, selectedModel);
+    const n = Math.max(1, Math.min(15, Math.floor(Math.abs(Number(config.count)) || 1)));
     if (requestConfig.apiFormat === "gemini") {
         try {
             return await requestGeminiImages(requestConfig, requestPrompt, references, n, options);
@@ -871,7 +881,24 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
 }
 
 export async function requestImageQuestion(config: AiConfig, messages: AiTextMessage[], onDelta: (text: string) => void, options?: RequestOptions) {
-    const requestConfig = resolveModelRequestConfig(config, config.model || config.textModel);
+    const selectedModel = config.model || config.textModel;
+    if (isWebChannelModel(selectedModel)) {
+        if (options?.agent) {
+            throw new Error("画布 AI 助手决策仅支持中转站 API 对话模型，请选择已配置的中转站文本模型");
+        }
+        let receivedDelta = false;
+        const wrappedDelta = (text: string) => {
+            if (!receivedDelta) {
+                receivedDelta = true;
+                options?.onStageChange?.("fetching");
+            }
+            onDelta(text);
+        };
+        const answer = await runWebChannelText(config, selectedModel, messages, wrappedDelta, options);
+        if (!answer.trim()) throw new Error(apiText("noContent"));
+        return answer;
+    }
+    const requestConfig = resolveModelRequestConfig(config, selectedModel);
     if (requestConfig.apiFormat === "sand" || requestConfig.apiFormat === "autodl" || requestConfig.apiFormat === "s65535") {
         throw new Error("当前中转站协议仅支持媒体生成，不支持文本对话");
     }

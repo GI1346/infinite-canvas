@@ -6,6 +6,8 @@ import { nanoid } from "nanoid";
 import i18n from "@/i18n";
 import { desktopProxyUrl } from "@/lib/desktop-network";
 import { normalizeVideoModeSetting } from "@/lib/media-size";
+import { decodeWebChannelModel, getWebModelMeta, getWebSiteMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { isWebModelReady, selectableWebModelsByCapability } from "@/stores/use-web-channel-store";
 
 export type ApiCallFormat = "openai" | "gemini" | "sand" | "autodl" | "routerapi" | "s65535";
 export type ModelCapability = "image" | "video" | "text" | "audio";
@@ -71,7 +73,7 @@ export type WebdavSyncConfig = {
     directory: string;
     lastSyncedAt: string;
 };
-export type ConfigTabKey = "channels" | "local-proxy" | "preferences" | "webdav" | "local-storage";
+export type ConfigTabKey = "channels" | "web-channels" | "local-proxy" | "preferences" | "webdav" | "local-storage";
 
 export type ChannelCredentialsImportResult = {
     status: "created" | "updated" | "missing-base-url" | "invalid-base-url";
@@ -268,6 +270,9 @@ function findChannelModel(config: AiConfig, value: string): { channel: ModelChan
 }
 
 export function modelCapabilityOf(config: AiConfig, value: string): ModelCapability | undefined {
+    if (isWebChannelModel(value)) {
+        return getWebModelMeta(value)?.capability;
+    }
     return findChannelModel(config, value)?.model.capability;
 }
 
@@ -289,14 +294,20 @@ export function resolveModelForCapability(config: AiConfig, currentModel: string
     return fallbackModel;
 }
 
-export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability) {
-    if (!capability) return config.models;
-    return config.channels
+export function selectableModelsByCapability(config: AiConfig, capability?: ModelCapability, options?: { includeWeb?: boolean }) {
+    const includeWeb = options?.includeWeb !== false;
+    const webModels = includeWeb ? selectableWebModelsByCapability(capability) : [];
+    if (!capability) return Array.from(new Set([...config.models, ...webModels]));
+    const apiModels = config.channels
         .filter((channel) => Boolean(channel.baseUrl.trim() && channel.apiKey.trim()))
         .flatMap((channel) => channel.models.filter((model) => model.capability === capability).map((model) => encodeChannelModel(channel.id, model.name)));
+    return [...apiModels, ...webModels];
 }
 
 function isAiConfigReady(config: AiConfig, model: string) {
+    if (isWebChannelModel(model)) {
+        return isWebModelReady(model);
+    }
     const match = findChannelModel(config, model);
     return Boolean(match && match.channel.baseUrl.trim() && match.channel.apiKey.trim());
 }
@@ -542,12 +553,22 @@ export function modelOptionName(value: string) {
 }
 
 export function modelOptionDisplayName(config: AiConfig, value: string) {
+    if (isWebChannelModel(value)) {
+        return getWebModelMeta(value)?.name || modelOptionName(value);
+    }
     const rawName = modelOptionName(value);
     const matched = findChannelModel(config, value);
     return modelDisplayName(rawName, matched?.model.label);
 }
 
 export function modelOptionLabel(config: AiConfig, value: string) {
+    if (isWebChannelModel(value)) {
+        const decoded = decodeWebChannelModel(value);
+        const meta = getWebModelMeta(value);
+        const site = decoded ? getWebSiteMeta(decoded.siteId) : undefined;
+        const display = meta?.name || decoded?.modelId || value;
+        return site ? `${display}（${site.name}网页）` : display;
+    }
     const decoded = decodeChannelModel(value);
     if (!decoded) return modelDisplayName(value);
     const channel = config.channels.find((item) => item.id === decoded.channelId);
@@ -563,6 +584,9 @@ export function modelOptionsFromChannels(channels: ModelChannel[]) {
 export function normalizeModelOptionValue(value: string | undefined, channels: ModelChannel[]) {
     const model = (value || "").trim();
     if (!model) return "";
+    if (isWebChannelModel(model)) {
+        return getWebModelMeta(model) ? model : "";
+    }
     const decoded = decodeChannelModel(model);
     if (decoded) {
         const channel = channels.find((item) => item.id === decoded.channelId);

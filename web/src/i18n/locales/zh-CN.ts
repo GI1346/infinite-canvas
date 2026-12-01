@@ -336,6 +336,7 @@ export default {
         history: "生成历史",
         resources: "资源管理器",
         settings: "系统设置",
+        "web-channels": "浏览器网页渠道",
     },
     topNav: {
         openMenu: "打开导航菜单",

@@ -9,6 +9,7 @@ import { getGenerationCount, newGenerationMetadata } from "@/lib/canvas/canvas-g
 import { imageQualityForModel, imageQualityOptions } from "@/lib/image-quality";
 import { inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
 import { ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasNodeData } from "@/types/canvas";
@@ -63,6 +64,7 @@ function QuickReferenceImage({ url, storageKey }: { url?: string; storageKey?: s
 function QuickDockParamMenu({
     label,
     ariaLabel,
+    title,
     display,
     accentValue,
     disabled,
@@ -72,6 +74,7 @@ function QuickDockParamMenu({
 }: {
     label: string;
     ariaLabel: string;
+    title?: string;
     display: string;
     accentValue?: boolean;
     disabled?: boolean;
@@ -88,10 +91,10 @@ function QuickDockParamMenu({
                 <button
                     type="button"
                     aria-label={ariaLabel}
-                    title={label}
+                    title={title ?? label}
                     disabled={disabled}
                     data-canvas-no-zoom
-                    className="inline-flex h-6 items-center justify-center gap-0.5 rounded-lg px-2 text-[11px] font-semibold leading-none transition hover:brightness-110 disabled:opacity-45"
+                    className="inline-flex h-6 items-center justify-center gap-0.5 rounded-lg px-2 text-[11px] font-semibold leading-none transition hover:brightness-110 disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:brightness-100"
                     style={{
                         color: accentValue ? theme.accent.base : theme.node.text,
                         background: open ? theme.accent.soft : theme.node.panel,
@@ -178,12 +181,13 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
         setHistory(next);
         try { localStorage.setItem(historyKey, JSON.stringify(next)); } catch { /* Keep session history if storage is full. */ }
     };
+    const isWebModel = isWebChannelModel(model);
     const submit = async () => {
         const text = prompt.trim();
         if (submittingRef.current || !canSubmit) return;
         submittingRef.current = true; setSubmitting(true);
         const sourceNodeIds = selectedNodes.map(({ id }) => id);
-        const payload = { prompt: text, sourceNodeIds, extraUploads: uploads, model, aspectRatio: ratio, resolution, quality: imageQualityForModel(model, quality), count };
+        const payload = { prompt: text, sourceNodeIds, extraUploads: uploads, model, aspectRatio: ratio, resolution, quality: imageQualityForModel(model, quality), count: isWebModel ? 1 : count };
         try {
             const result = await onSubmitGenerate(payload);
             if (!result?.createdNodeIds.length) return;
@@ -281,7 +285,7 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
                                 />
                             )}
                         </QuickDockParamMenu>
-                        <QuickDockParamMenu label="清晰度" ariaLabel="快捷生图清晰度" display={resolution === "auto" ? "自动" : resolution.toUpperCase()} disabled={submitting}>
+                        <QuickDockParamMenu label="清晰度" ariaLabel="快捷生图清晰度" title={isWebModel ? "网页端账号暂不支持自定义清晰度" : "清晰度"} display={isWebModel ? "默认" : resolution === "auto" ? "自动" : resolution.toUpperCase()} disabled={submitting || isWebModel}>
                             {() => (
                                 <CapsuleSlider
                                     theme={theme}
@@ -299,7 +303,7 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
                                 />
                             )}
                         </QuickDockParamMenu>
-                        <QuickDockParamMenu label="质量" ariaLabel="快捷生图质量" display={activeQuality === "auto" ? "自动" : activeQuality} disabled={submitting || !supportedQualities.length}>
+                        <QuickDockParamMenu label="质量" ariaLabel="快捷生图质量" title={isWebModel ? "网页端账号暂不支持自定义质量" : "质量"} display={isWebModel ? "默认" : activeQuality === "auto" ? "自动" : activeQuality} disabled={submitting || isWebModel || !supportedQualities.length}>
                             {() => (
                                 <CapsuleSlider
                                     theme={theme}
@@ -317,7 +321,7 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
                                 />
                             )}
                         </QuickDockParamMenu>
-                        <QuickDockParamMenu label="张数" ariaLabel="快捷生图张数" display={`${count}张`} accentValue disabled={submitting}>
+                        <QuickDockParamMenu label="张数" ariaLabel="快捷生图张数" title={isWebModel ? "网页端账号暂不支持自定义数量" : "张数"} display={isWebModel ? "1张" : `${count}张`} accentValue={!isWebModel} disabled={submitting || isWebModel}>
                             {() => (
                                 <CapsuleSlider
                                     theme={theme}

@@ -12,6 +12,7 @@ import HistoryPage from "@/pages/history";
 import ResourcesPage from "@/pages/resources";
 import NotFound from "@/pages/not-found";
 import VideoPage from "@/pages/video";
+import WebChannelsPage from "@/pages/web-channels";
 
 export const router = createBrowserRouter([
     {
@@ -33,6 +34,7 @@ export const router = createBrowserRouter([
             { path: "/canvas/:id", element: <CanvasProjectPage /> },
             { path: "/config", element: <ConfigPage /> },
             { path: "/settings", element: <ConfigPage /> },
+            { path: "/web-channels", element: <WebChannelsPage /> },
         ],
     },
     { path: "*", element: <NotFound /> },

@@ -40,7 +40,7 @@ export function VideoSettingsPanel({ config, onConfigChange, theme, showTitle = 
     const activeModel = config.model || config.videoModel || "";
     const decodedModel = decodeChannelModel(activeModel);
     const activeChannel = decodedModel ? config.channels.find((item) => item.id === decodedModel.channelId) : undefined;
-    const rawModelName = modelOptionName(activeModel);
+    const rawModelName = activeModel.startsWith("web:") ? activeModel : modelOptionName(activeModel);
     const modelResolutions = videoResolutionStopsForModel(rawModelName, activeChannel?.apiFormat);
     const durationRange = videoDurationRangeForModel(rawModelName, activeChannel?.apiFormat);
     const seconds = Number(clampVideoSecondsToRange(config.videoSeconds || "6", durationRange));

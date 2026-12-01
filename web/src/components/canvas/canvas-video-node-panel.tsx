@@ -11,6 +11,7 @@ import { buildCanvasResourceReferences, getGroupResourceNodes, orderReferenceNod
 import { VIDEO_QUICK_CAMERA_CHIPS } from "@/lib/canvas/video-presets";
 import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, resolveEffectiveVideoMode, videoDurationRangeForModel, videoDurationStopsForRange, videoRatioOptions, videoResolutionStopsForModel, type VideoExplicitMode } from "@/lib/media-size";
 import { fetchAutoDLWorkflowSpec, type AutoDLWorkflowSpec } from "@/services/api/relay-adapters";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
 import { boolConfig, decodeChannelModel, modelOptionName, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
@@ -108,9 +109,9 @@ export function CanvasVideoNodePanel({
         return () => controller.abort();
     }, [activeChannel?.id, activeChannel?.baseUrl, activeChannel?.apiKey, activeChannel?.apiFormat, activeRawModel]);
     const resolutionStopsFor = (modelValue: string | undefined) =>
-        videoResolutionStopsForModel(modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
+        videoResolutionStopsForModel(modelValue?.startsWith("web:") ? modelValue : modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
     const durationRangeFor = (modelValue: string | undefined) =>
-        videoDurationRangeForModel(modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
+        videoDurationRangeForModel(modelValue?.startsWith("web:") ? modelValue : modelOptionName(modelValue || ""), channelApiFormatFor(modelValue));
     const resolutionStops = useMemo(() => {
         if (activeChannel?.apiFormat === "autodl" && dynamicAutoDLSpec?.resolutionTiers?.length) {
             return dynamicAutoDLSpec.resolutionTiers.map((value) => ({ value, label: formatVideoResolutionLabel(value) }));
@@ -146,7 +147,11 @@ export function CanvasVideoNodePanel({
         () => new Map(mentionReferences.filter((item) => item.active && item.kind === "image").map(({ nodeId }, index) => [nodeId, index + 1])),
         [mentionReferences],
     );
-    const canGenerate = Boolean(prompt.trim()) || (effectiveVideoMode !== "text" && buildCanvasResourceReferences(upstreamNodes).some((ref) => Boolean(ref.text?.trim())));
+    const hasUpstreamText = useMemo(
+        () => buildCanvasResourceReferences(upstreamNodes).some((ref) => Boolean(ref.text?.trim())),
+        [upstreamNodes],
+    );
+    const canGenerate = Boolean(prompt.trim()) || hasUpstreamText;
 
     const updatePrompt = (value: string) => {
         setPrompt(value);
@@ -355,10 +360,10 @@ export function CanvasVideoNodePanel({
                             </button>
                             {renderFrameSlot("尾帧（可选）", "#38bdf8", orderedImageNodes[1])}
                         </div>
-                    ) : orderedImageNodes.length > 0 || nonImageMediaCount > 0 ? (
+                    ) : orderedImageNodes.length > 0 || nonImageMediaCount > 0 || connectedNodes.length > 0 ? (
                         <>
-                            {imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />}
-                            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
+                            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
+                            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages excludeText onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
                         </>
                     ) : (
                         <button
@@ -385,9 +390,9 @@ export function CanvasVideoNodePanel({
                             onEscape={large ? close : undefined}
                             submitWithModifier
                             containerClassName={large ? "min-h-0 flex-1" : undefined}
-                            className={`thin-scrollbar w-full cursor-text resize-none overflow-y-auto px-3 py-2 outline-none ${large ? "h-full min-h-0 text-base leading-7" : "h-28 text-xs leading-5"} ${large ? expandedComposerInputSurface : composerInputSurface}`}
+                            className={`thin-scrollbar w-full cursor-text resize-none overflow-y-auto px-3.5 py-2.5 outline-none ${large ? "h-full min-h-0 text-lg leading-7" : "h-40 text-base leading-[1.65]"} ${large ? expandedComposerInputSurface : composerInputSurface}`}
                             style={{ color: theme.node.text, borderColor: theme.node.stroke }}
-                            placeholder={t("canvas.promptPanel.video")}
+                            placeholder={hasUpstreamText ? "已自动采用上游文本作为提示词，可直接点「生成」，或补充运镜与画面要求" : t("canvas.promptPanel.video")}
                         />
                         <div className="flex flex-wrap items-center gap-1">
                             <span className="inline-flex items-center gap-1 text-[10px]" style={{ color: theme.node.muted }}><Film className="size-3" />运镜词：</span>
@@ -452,8 +457,9 @@ export function CanvasVideoNodePanel({
                             <VideoParamMenu
                                 ariaLabel="视频清晰度"
                                 label="清晰"
-                                value={formatVideoResolutionLabel(resolution)}
-                                disabled={isRunning}
+                                title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义清晰度" : undefined}
+                                value={isWebChannelModel(config.model) ? "默认" : formatVideoResolutionLabel(resolution)}
+                                disabled={isRunning || isWebChannelModel(config.model)}
                                 wide
                                 fixedZoom={large ? 1 : undefined}
                             >
@@ -584,7 +590,7 @@ export function CanvasVideoNodePanel({
     );
 }
 
-function VideoParamMenu({ label, ariaLabel, value, disabled, wide, menuWidth, fixedZoom, children }: { label: string; ariaLabel: string; value: string; disabled?: boolean; wide?: boolean; menuWidth?: number; fixedZoom?: number; children: (close: () => void) => ReactNode }) {
+function VideoParamMenu({ label, ariaLabel, title, value, disabled, wide, menuWidth, fixedZoom, children }: { label: string; ariaLabel: string; title?: string; value: string; disabled?: boolean; wide?: boolean; menuWidth?: number; fixedZoom?: number; children: (close: () => void) => ReactNode }) {
     const [open, setOpen] = useState(false);
     const { triggerRef, zoom } = useCanvasMenuZoom(open);
     const menuZoom = fixedZoom ?? zoom;
@@ -596,9 +602,10 @@ function VideoParamMenu({ label, ariaLabel, value, disabled, wide, menuWidth, fi
                     ref={triggerRef}
                     type="button"
                     aria-label={ariaLabel}
+                    title={title}
                     disabled={disabled}
                     data-canvas-no-zoom
-                    className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-2 leading-none transition hover:bg-black/5 focus-visible:outline disabled:opacity-40 dark:hover:bg-white/10"
+                    className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-2 leading-none transition hover:bg-black/5 focus-visible:outline disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent dark:hover:bg-white/10 dark:disabled:hover:bg-transparent"
                     style={{ background: open ? theme.node.panel : "transparent", color: theme.node.text }}
                 >
                     <span className="text-[10px]" style={{ color: theme.node.muted }}>{label}</span>

@@ -392,7 +392,7 @@ export type CanvasNodeMetadata = {
     bytes?: number;
     durationMs?: number;
     videoTaskId?: string;
-    videoTaskProvider?: "openai" | "gemini" | "sand" | "autodl" | "routerapi" | "s65535";
+    videoTaskProvider?: "openai" | "gemini" | "sand" | "autodl" | "routerapi" | "s65535" | "web";
     groupId?: string;
     groupColor?: string;
     interactive?: boolean; // Plugin node interaction/move state; see CanvasNodeDefinition.interactionToggle.

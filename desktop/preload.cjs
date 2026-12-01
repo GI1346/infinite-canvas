@@ -43,3 +43,27 @@ contextBridge.exposeInMainWorld('blinkflowHarness', {
   onCancel: (handler) => { const listener = (_event, id) => handler(id); ipcRenderer.on('harness:cancel', listener); return () => ipcRenderer.removeListener('harness:cancel', listener); },
   respond: (id, result) => ipcRenderer.send('harness:response', id, result),
 });
+
+contextBridge.exposeInMainWorld('blinkflowBrowser', {
+  openTab: (payload) => ipcRenderer.invoke('browser:open-tab', payload),
+  closeTab: (payload) => ipcRenderer.invoke('browser:close-tab', payload),
+  listTabs: () => ipcRenderer.invoke('browser:list-tabs'),
+  setLayout: (payload) => ipcRenderer.invoke('browser:set-layout', payload),
+  navigate: (payload) => ipcRenderer.invoke('browser:navigate', payload),
+  control: (payload) => ipcRenderer.invoke('browser:control', payload),
+  setTaskActive: (payload) => ipcRenderer.invoke('browser:set-task-active', payload),
+  evalScript: (payload) => ipcRenderer.invoke('browser:eval', payload),
+  cdpInput: (payload) => ipcRenderer.invoke('browser:cdp-input', payload),
+  writeTempFiles: (payload) => ipcRenderer.invoke('browser:write-temp-files', payload),
+  cleanupTempFiles: (payload) => ipcRenderer.invoke('browser:cleanup-temp-files', payload),
+  armDownload: (payload) => ipcRenderer.invoke('browser:arm-download', payload),
+  waitDownload: (payload) => ipcRenderer.invoke('browser:wait-download', payload),
+  cancelDownload: (payload) => ipcRenderer.invoke('browser:cancel-download', payload),
+  sessionFetch: (payload) => ipcRenderer.invoke('browser:session-fetch', payload),
+  checkCookies: (payload) => ipcRenderer.invoke('browser:check-cookies', payload),
+  onTabEvent: (handler) => {
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on('browser:tab-event', listener);
+    return () => ipcRenderer.removeListener('browser:tab-event', listener);
+  },
+});

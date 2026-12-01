@@ -126,8 +126,8 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
         >
             {mediaPanel && <GenerationReferenceHeader theme={theme} count={imageNumbers.size} expanded={large} collapsed={collapsed} onSelect={onStartReferenceSelection ? selectReferences : undefined} onAddImage={onAddImageReference ? (image) => onAddImageReference(node.id, image) : undefined} onOpenPresets={() => setPresetModalOpen(true)} onExpand={openExpandedEditor} onCollapse={() => setCollapsed((previous) => !previous)} onClose={close} />}
             {(large || !collapsed) && <>
-            {mediaPanel && imageNumbers.size > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />}
-            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages={mediaPanel} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={mediaPanel ? undefined : onStartReferenceSelection} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
+            {mediaPanel && connectedNodes.length > 0 && <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} imageNumbers={imageNumbers} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />}
+            <CanvasNodeReferenceBar nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onlyNonImages={mediaPanel} excludeText={mediaPanel} onDisconnect={onDisconnectReference} onReorder={isRunning ? undefined : (referenceNodeOrder) => onConfigChange(node.id, { referenceNodeOrder })} onStartSelection={mediaPanel ? undefined : onStartReferenceSelection} onQuickMention={(refNode) => quickMentionIn(large, refNode)} />
             <CanvasPromptChipInput
                 inputRef={large ? expandedInputRef : normalInputRef}
                 value={prompt}
@@ -136,7 +136,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                 onChange={updatePrompt}
                 onSubmit={() => submit(large)} onEscape={large ? close : undefined} submitWithModifier={mediaPanel}
                 containerClassName={large ? "min-h-0 flex-1" : undefined}
-                className={`thin-scrollbar w-full cursor-text resize-none overflow-y-auto px-3 py-2 outline-none ${large ? "h-full min-h-0 text-base leading-7" : "h-40 text-sm leading-5"} ${large ? expandedComposerInputSurface : mediaPanel ? composerInputSurface : "rounded-xl"}`}
+                className={`thin-scrollbar w-full cursor-text resize-none overflow-y-auto px-3.5 py-2.5 outline-none ${large ? "h-full min-h-0 text-lg leading-7" : "h-44 text-base leading-[1.65]"} ${large ? expandedComposerInputSurface : mediaPanel ? composerInputSurface : "rounded-xl"}`}
                 style={{ color: theme.node.text, borderColor: mediaPanel ? theme.node.stroke : undefined }}
                 placeholder={t(`canvas.promptPanel.${mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode}`)}
             />
@@ -166,12 +166,12 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                         </>
                     ) : mode === "audio" ? (
                         <>
-                            <ModelPicker groupByChannel config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="audio" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
+                            <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="audio" onMissingConfig={() => openConfigDialog(true)} className="!h-9 !rounded-xl !text-xs max-w-[190px]" />
                             <CanvasAudioSettingsPopover config={config} buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))} />
                         </>
                     ) : (
                         <>
-                            <ModelPicker groupByChannel config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="text" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
+                            <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="text" onMissingConfig={() => openConfigDialog(true)} className="!h-9 !rounded-xl !text-xs max-w-[190px]" />
                             <CanvasTextSettingsPopover config={config} count={node.metadata?.textCount || 1} onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })} onCountChange={(textCount) => onConfigChange(node.id, { textCount })} />
                         </>
                     )}

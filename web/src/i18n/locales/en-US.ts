@@ -336,6 +336,7 @@ export default {
         history: "Generation History",
         resources: "Resources",
         settings: "System Settings",
+        "web-channels": "Web Browser Channels",
     },
     topNav: {
         openMenu: "Open navigation menu",

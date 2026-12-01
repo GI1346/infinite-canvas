@@ -7,6 +7,8 @@ import { clampVideoSeconds, computeVideoSize, inferVideoRatio, resolveEffectiveV
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildApiUrl, modelOptionName, resolveModelRequestConfig, withLocalProxy, type AiConfig, type ApiCallFormat } from "@/stores/use-config-store";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { runWebChannelVideo } from "@/services/web-channels/bridge";
 import { createAutoDLVideoTask, createRouterApiVideoTask, createS65535VideoTask, createSandVideoTask, pollAutoDLVideoTask, pollRouterApiVideoTask, pollS65535VideoTask, pollSandVideoTask } from "./relay-adapters";
 import type { GenerationStage } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
@@ -20,7 +22,8 @@ type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: 
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
-export type VideoGenerationTask = { id: string; provider: ApiCallFormat; model: string };
+export type VideoGenerationTask = { id: string; provider: ApiCallFormat | "web"; model: string };
+const webVideoTaskStates = new Map<string, VideoGenerationTaskState>();
 type GeminiInlineData = { bytesBase64Encoded: string; mimeType: string };
 type GeminiVideoOperation = {
     name?: string;
@@ -42,6 +45,19 @@ function aiHeaders(config: AiConfig, contentType?: string) {
 }
 
 export async function requestVideoGeneration(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationResult> {
+    const selectedModel = (config.model || config.videoModel).trim();
+    if (isWebChannelModel(selectedModel)) {
+        const effectiveMode = resolveEffectiveVideoMode(config.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
+        const effectiveReferences =
+            effectiveMode === "text"
+                ? []
+                : effectiveMode === "first" || effectiveMode === "last"
+                  ? references.slice(0, 1)
+                  : effectiveMode === "frames"
+                    ? references.slice(0, 2)
+                    : references;
+        return await runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, options);
+    }
     return waitForVideoGenerationTask(config, await createVideoGenerationTask(config, prompt, references, options), options);
 }
 
@@ -81,6 +97,30 @@ function videoTaskFailed(message: string) {
 
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
     const selectedModel = (config.model || config.videoModel).trim();
+    if (isWebChannelModel(selectedModel)) {
+        const effectiveMode = resolveEffectiveVideoMode(config.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
+        const effectiveReferences =
+            effectiveMode === "text"
+                ? []
+                : effectiveMode === "first" || effectiveMode === "last"
+                  ? references.slice(0, 1)
+                  : effectiveMode === "frames"
+                    ? references.slice(0, 2)
+                    : references;
+        const id = `web-video-${nanoid()}`;
+        webVideoTaskStates.set(id, { status: "pending" });
+        void runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, options)
+            .then((result) => {
+                webVideoTaskStates.set(id, { status: "completed", result });
+            })
+            .catch((error) => {
+                webVideoTaskStates.set(id, {
+                    status: "failed",
+                    error: error instanceof Error ? error.message : String(error),
+                });
+            });
+        return { id, provider: "web", model: selectedModel };
+    }
     const requestConfig = resolveModelRequestConfig(config, selectedModel);
     assertVideoConfig(requestConfig, requestConfig.model);
     const effectiveMode = resolveEffectiveVideoMode(requestConfig.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
@@ -104,6 +144,12 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
 }
 
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
+    if (task.provider === "web") {
+        const state = webVideoTaskStates.get(task.id);
+        if (!state) return { status: "failed", error: "网页端视频任务状态已过期，请重新生成" };
+        if (state.status !== "pending") webVideoTaskStates.delete(task.id);
+        return state;
+    }
     const requestConfig = resolveModelRequestConfig(config, task.model);
     assertVideoConfig(requestConfig, requestConfig.model);
     if (task.provider === "gemini") return pollGeminiVideoTask(requestConfig, task, options);

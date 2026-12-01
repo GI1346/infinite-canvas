@@ -14,6 +14,7 @@ import { TABLE_TYPE, CONCURRENT_TYPE, channelsFor, channelItems, inputTextAt, em
 import { computeMediaSize, inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
 import { workflowDisplayMetadata } from "@/lib/canvas/workflow-display-size";
 import { formatCompactGenerationStageLabel } from "@/lib/generation-timer";
+import { ModelPicker } from "@/components/model-picker";
 import { resolveModelForCapability, useEffectiveConfig } from "@/stores/use-config-store";
 import { generationTaskKey, useGenerationRunnerStore } from "@/stores/canvas/use-generation-runner-store";
 import { ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews, uploadImage, resolveImageUrl } from "@/services/image-storage";
@@ -314,16 +315,26 @@ function ConcurrentContent({ ctx }: { ctx: CanvasNodeContext }) {
         </div>
         <div className="shrink-0 space-y-1.5 border-b px-3 py-2" style={{ borderColor: softBorder }}>
             {(() => {
-                const models = ctx.ai.listModels("image");
-                const selectedModelLabel = !meta.model ? "使用画布默认模型" : models.find((m) => m.value === meta.model)?.label || `缺失模型：${meta.model}`;
+                const mode = meta.generationMode === "text" || meta.generationMode === "video" ? meta.generationMode : "image";
+                const models = ctx.ai.listModels(mode);
                 const activeRatio = meta.imageAspectRatio || inferMediaRatio(size);
                 const activeScale = meta.imageResolution || inferMediaScale(size);
                 return <>
-                    <div className="relative flex h-8 items-center gap-2 rounded-xl border px-2.5 transition-colors focus-within:border-[#0ea977] hover:border-[#0ea977]/50" style={{ borderColor: theme.node.stroke, background: theme.glass.inset, opacity: running ? 0.55 : 1 }}>
-                        <span className="flex size-4 shrink-0 items-center justify-center rounded text-[9px] font-bold leading-none" style={{ background: theme.accent.soft, color: theme.accent.base }}>AI</span>
-                        <span className="min-w-0 flex-1 truncate text-xs font-medium leading-none" style={{ color: theme.node.text }}>{selectedModelLabel}</span>
-                        <ChevronDown className="size-3.5 shrink-0 opacity-55" style={{ color: theme.node.muted }} />
-                        <select aria-label="模型与中转站" disabled={running} className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0 disabled:cursor-not-allowed" value={meta.model || ""} onChange={(e) => ctx.updateMetadata({ model: e.target.value || undefined, quality: imageQualityForModel(resolveModelForCapability(config, e.target.value, "image"), quality) })}>
+                    <div className="relative">
+                        <ModelPicker
+                            className="!h-8 !gap-1.5 !rounded-xl !px-2.5 !text-xs"
+                            config={config}
+                            value={meta.model || model}
+                            capability={mode}
+                            groupByChannel="list"
+                            menuZoom={1}
+                            fullWidth
+                            disabled={running}
+                            ariaLabel="选择并发生成模型"
+                            placeholder="使用画布默认模型"
+                            onChange={(nextModel) => ctx.updateMetadata({ model: nextModel || undefined, quality: imageQualityForModel(resolveModelForCapability(config, nextModel, mode), quality) })}
+                        />
+                        <select aria-label="模型与中转站" tabIndex={-1} disabled={running} className="sr-only" value={meta.model || ""} onChange={(e) => ctx.updateMetadata({ model: e.target.value || undefined, quality: imageQualityForModel(resolveModelForCapability(config, e.target.value, mode), quality) })}>
                             <option style={optionStyle} value="">使用画布默认模型</option>
                             {meta.model && !models.some((m) => m.value === meta.model) && <option style={optionStyle} value={meta.model}>缺失模型：{meta.model}</option>}
                             {models.map((m) => <option style={optionStyle} key={m.value} value={m.value}>{m.label}</option>)}

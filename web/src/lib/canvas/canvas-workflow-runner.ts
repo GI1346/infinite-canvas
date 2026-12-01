@@ -14,6 +14,8 @@ import { CONCURRENT_TYPE, generationRows, selectedGenerationRows, runRowPool, ru
 import { uploadMediaFile } from "@/services/file-storage";
 import { uploadImage } from "@/services/image-storage";
 import { resolveModelRequestConfig, selectableModelsByCapability, type AiConfig } from "@/stores/use-config-store";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { isWebModelReady } from "@/stores/use-web-channel-store";
 import type { CanvasConnection, CanvasNodeData, CanvasNodeMetadata, GenerationStage } from "@/types/canvas";
 import type { CanvasPluginAi, PluginModelCapability } from "@/types/canvas-plugin";
 
@@ -57,6 +59,10 @@ function assertRun(host: CanvasWorkflowHost, id: string, run: WorkflowRun) {
 function checkedModel(host: CanvasWorkflowHost, model: string, mode: PluginModelCapability) {
     const config = host.getConfig();
     if (!selectableModelsByCapability(config, mode).includes(model) || !host.ai.listModels(mode).some((option) => option.value === model)) throw new Error("请选择当前已配置渠道下的对应模型；模型缺失时不会回退其他渠道");
+    if (isWebChannelModel(model)) {
+        if (!isWebModelReady(model)) throw new Error("所选网页渠道尚未登录，请先在画布内置浏览器中登录账号");
+        return model;
+    }
     // Resolving verifies that this exact channel has its own URL/Key before any paid request starts.
     const resolved = resolveModelRequestConfig(config, model);
     if (!resolved.baseUrl.trim()) throw new Error("请配置所选渠道的 URL");

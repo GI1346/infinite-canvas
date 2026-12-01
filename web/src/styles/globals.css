@@ -823,10 +823,19 @@ html.dark {
   stroke-dasharray: 24 100;
   animation: bfWireFlow 0.56s cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
+@keyframes bfMentionChipPop {
+  0% { transform: scale(0.58); opacity: 0.35; }
+  62% { transform: scale(1.08); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+.bf-mention-chip-pop {
+  transform-origin: 50% 60%;
+  animation: bfMentionChipPop 0.34s cubic-bezier(0.34, 1.56, 0.64, 1) both;
+}
 
 @media (prefers-reduced-motion: reduce) {
   .bf-morph-drawer, .bf-mag-btn, .bf-spring-search, .bf-nav-indicator, .bf-wire-target-hover { transition: none; }
-  .bf-spring-pop, .bf-digit-roll, .bf-goo-dot, .bf-wire-snap-bounce, .bf-port-ripple, .bf-wire-flow { animation: none; }
+  .bf-spring-pop, .bf-digit-roll, .bf-goo-dot, .bf-wire-snap-bounce, .bf-port-ripple, .bf-wire-flow, .bf-mention-chip-pop { animation: none; }
   .bf-mag-btn:hover, .bf-mag-btn:active, .bf-wire-target-hover { transform: none; }
 }
 

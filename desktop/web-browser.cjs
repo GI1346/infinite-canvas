@@ -1,0 +1,940 @@
+const { BrowserWindow, WebContentsView, ipcMain, session } = require('electron');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const { createWebView2BrowserManager } = require('./webview2-bridge.cjs');
+
+const MAX_FETCH_BYTES = 260 * 1024 * 1024; // 260 MB ceiling for generated videos
+const MAX_UPLOAD_FILE_BYTES = 40 * 1024 * 1024;
+const DEFAULT_KEEPALIVE_BOUNDS = { x: 0, y: 0, width: 1280, height: 800 };
+
+const OAUTH_ALLOWED_HOSTS = [
+  'accounts.google.com',
+  'accounts.youtube.com',
+  'appleid.apple.com',
+  'auth0.com',
+  'auth.openai.com',
+  'login.microsoftonline.com',
+  'login.live.com',
+  'github.com',
+  'x.com',
+  'twitter.com',
+  'accounts.x.ai',
+  'sso.doubao.com',
+  'passport.doubao.com',
+  'passport.douyin.com',
+  'open.weixin.qq.com',
+  'graph.qq.com',
+  'oauth.bytedance.com',
+  'sso.bytedance.com',
+  'open.feishu.cn',
+  'labs.google',
+  'gemini.google.com',
+  'chatgpt.com',
+  'chat.deepseek.com',
+  'grok.com',
+  'www.doubao.com',
+  'doubao.com',
+  'yuanbao.tencent.com',
+  'hunyuan.tencent.com',
+  'qq.com',
+  'ptlogin2.qq.com',
+  'xui.ptlogin2.qq.com',
+  'ssl.ptlogin2.qq.com',
+];
+
+function isPrivateOrLocalHost(hostname) {
+  const host = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) return true;
+  if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '0.0.0.0' || host.endsWith('.local') || host.endsWith('.localhost')) {
+    return true;
+  }
+  if (/^127\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
+  if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
+  if (/^169\.254\.\d+\.\d+$/.test(host)) return true;
+  const m172 = host.match(/^172\.(\d+)\.\d+\.\d+$/);
+  if (m172 && Number(m172[1]) >= 16 && Number(m172[1]) <= 31) return true;
+  if (/^(?:fc|fd|fe80)/i.test(host) && host.includes(':')) return true;
+  return false;
+}
+
+function assertAllowedPublicHttpsUrl(rawUrl) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw new Error('网址格式无效，仅允许公开的 https:// 网页地址');
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error('内置浏览器仅允许访问 https:// 网页地址');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('不允许携带内嵌凭据的网址');
+  }
+  if (isPrivateOrLocalHost(parsed.hostname)) {
+    throw new Error('安全限制：内置浏览器禁止访问本机或内网地址');
+  }
+  return parsed.href;
+}
+
+function isOAuthHost(rawUrl) {
+  try {
+    const parsed = new URL(assertAllowedPublicHttpsUrl(rawUrl));
+    const host = parsed.hostname.toLowerCase();
+    return OAUTH_ALLOWED_HOSTS.some((allowed) => host === allowed || host.endsWith('.' + allowed));
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeProfileKey(raw) {
+  const clean = String(raw || 'default').trim().toLowerCase().replace(/[^a-z0-9_-]/g, '_').slice(0, 64);
+  if (!clean || clean === '.' || clean === '..') return 'default';
+  return clean;
+}
+
+function sanitizeFilename(name, fallback = 'file.bin') {
+  const base = path.basename(String(name || fallback)).replace(/[<>:"/\\|?*\x00-\x1f]/g, '_').trim();
+  if (!base || base === '.' || base === '..') return fallback;
+  return base.slice(0, 140);
+}
+
+function normalizeUserAgent(ua) {
+  const raw = String(ua || '');
+  return raw
+    .replace(/\s*Electron\/[^\s]+/gi, '')
+    .replace(/\s*BlinkFlow\/[^\s]+/gi, '')
+    .replace(/\s*infinite-canvas\/[^\s]+/gi, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function sanitizeBounds(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const x = Math.round(Number(bounds.x));
+  const y = Math.round(Number(bounds.y));
+  const width = Math.round(Number(bounds.width));
+  const height = Math.round(Number(bounds.height));
+  if (![x, y, width, height].every(Number.isFinite) || width < 80 || height < 80) return null;
+  return { x: Math.max(0, x), y: Math.max(0, y), width: Math.min(8192, width), height: Math.min(8192, height) };
+}
+
+function guessMimeFromFilename(filename) {
+  const ext = path.extname(String(filename || '')).toLowerCase();
+  const map = {
+    '.png': 'image/png',
+    '.jpg': 'image/jpeg',
+    '.jpeg': 'image/jpeg',
+    '.webp': 'image/webp',
+    '.gif': 'image/gif',
+    '.mp4': 'video/mp4',
+    '.webm': 'video/webm',
+    '.mov': 'video/quicktime',
+    '.json': 'application/json',
+    '.txt': 'text/plain',
+  };
+  return map[ext] || 'application/octet-stream';
+}
+
+function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
+  // Prefer official Windows Microsoft Edge WebView2 host when available (same native runtime as Tauri WebView2).
+  try {
+    const wv2 = createWebView2BrowserManager({
+      win,
+      dataDirectory,
+      trusted,
+      logError,
+      assertAllowedPublicHttpsUrl,
+      sanitizeProfileKey,
+      sanitizeFilename,
+      sanitizeBounds,
+      guessMimeFromFilename,
+    });
+    if (wv2) return wv2;
+  } catch (err) {
+    logError?.('webview2-init-fallback', err);
+  }
+
+  const webBrowserRoot = path.join(dataDirectory, 'WebBrowser');
+  const tempUploadRoot = path.join(dataDirectory, 'Temp', 'web-uploads');
+  const tempDownloadRoot = path.join(dataDirectory, 'Temp', 'web-downloads');
+  const userDownloadsRoot = path.join(dataDirectory, 'Downloads');
+
+  fs.mkdirSync(webBrowserRoot, { recursive: true });
+  fs.mkdirSync(tempUploadRoot, { recursive: true });
+  fs.mkdirSync(tempDownloadRoot, { recursive: true });
+
+  /** @type {Map<string, any>} */
+  const tabs = new Map();
+  /** @type {Map<string, Electron.Session>} */
+  const sessions = new Map();
+  /** @type {Set<BrowserWindow>} */
+  const oauthPopups = new Set();
+  /** @type {Map<string, { tabId: string, createdAt: number, promise: Promise<any>, resolve: Function, reject: Function, timer: any, settled: boolean }>} */
+  const downloadCaptures = new Map();
+  /** @type {Map<number, string>} */
+  const webContentsIdToTabId = new Map();
+
+  let layoutState = {
+    visible: false,
+    activeTabId: '',
+    bounds: DEFAULT_KEEPALIVE_BOUNDS,
+  };
+
+  function emitTabEvent(payload) {
+    try {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send('browser:tab-event', payload);
+      }
+    } catch {
+      // Renderer may be unloading.
+    }
+  }
+
+  function getOrCreateSession(profileKey) {
+    const safeKey = sanitizeProfileKey(profileKey);
+    const existing = sessions.get(safeKey);
+    if (existing) return existing;
+
+    const storagePath = path.join(webBrowserRoot, safeKey);
+    fs.mkdirSync(storagePath, { recursive: true });
+    const ses = session.fromPath(storagePath);
+
+    try {
+      const cleanUa = normalizeUserAgent(ses.getUserAgent());
+      if (cleanUa) ses.setUserAgent(cleanUa);
+    } catch {
+      // Ignore UA normalization error.
+    }
+
+    // Hook downloads once per persistent session.
+    ses.on('will-download', (_event, item, wc) => {
+      const tabId = wc ? webContentsIdToTabId.get(wc.id) : undefined;
+      const armed = findPendingCaptureForTab(tabId);
+      const rawName = sanitizeFilename(item.getFilename(), 'web-download.bin');
+
+      if (armed) {
+        armed.claimed = true;
+        const dest = path.join(tempDownloadRoot, `${crypto.randomUUID()}-${rawName}`);
+        item.setSavePath(dest);
+        item.once('done', (_doneEvent, state) => {
+          if (armed.settled) {
+            fs.rmSync(dest, { force: true });
+            return;
+          }
+          clearTimeout(armed.timer);
+          armed.settled = true;
+          downloadCaptures.delete(armed.captureId);
+          if (state !== 'completed') {
+            fs.rmSync(dest, { force: true });
+            armed.reject(new Error(`网页文件下载未完成（状态：${state}）`));
+            return;
+          }
+          try {
+            const stat = fs.statSync(dest);
+            if (stat.size > MAX_FETCH_BYTES) {
+              fs.rmSync(dest, { force: true });
+              armed.reject(new Error('下载文件超过大小限制'));
+              return;
+            }
+            const buf = fs.readFileSync(dest);
+            fs.rmSync(dest, { force: true });
+            armed.resolve({
+              ok: true,
+              filename: rawName,
+              mimeType: item.getMimeType() || guessMimeFromFilename(rawName),
+              dataBase64: buf.toString('base64'),
+              bytes: buf.byteLength,
+            });
+          } catch (error) {
+            fs.rmSync(dest, { force: true });
+            armed.reject(error);
+          }
+        });
+        return;
+      }
+
+      // Manual user download in the embedded browser: save to BlinkFlowData/Downloads.
+      fs.mkdirSync(userDownloadsRoot, { recursive: true });
+      const parsed = path.parse(rawName);
+      let destination = path.join(userDownloadsRoot, rawName);
+      let index = 1;
+      while (fs.existsSync(destination)) {
+        destination = path.join(userDownloadsRoot, `${parsed.name} (${index++})${parsed.ext}`);
+      }
+      item.setSavePath(destination);
+    });
+
+    sessions.set(safeKey, ses);
+    return ses;
+  }
+
+  function findPendingCaptureForTab(tabId) {
+    let best = null;
+    for (const entry of downloadCaptures.values()) {
+      if (entry.settled || entry.claimed) continue;
+      if (tabId && entry.tabId !== tabId) continue;
+      if (!best || entry.createdAt < best.createdAt) {
+        best = entry;
+      }
+    }
+    return best;
+  }
+
+  function snapshotTab(tab) {
+    const wc = tab.view.webContents;
+    const destroyed = wc.isDestroyed();
+    return {
+      tabId: tab.tabId,
+      siteId: tab.siteId || '',
+      profileKey: tab.profileKey,
+      url: destroyed ? tab.lastUrl : wc.getURL() || tab.lastUrl,
+      title: destroyed ? tab.lastTitle : wc.getTitle() || tab.lastTitle,
+      loading: destroyed ? false : wc.isLoading(),
+      canGoBack: destroyed ? false : wc.navigationHistory.canGoBack(),
+      canGoForward: destroyed ? false : wc.navigationHistory.canGoForward(),
+      zoomFactor: destroyed ? 1 : wc.getZoomFactor(),
+      activeTasks: tab.activeTasks,
+    };
+  }
+
+  function applyLayout() {
+    if (win.isDestroyed()) return;
+    const validBounds = sanitizeBounds(layoutState.bounds) || DEFAULT_KEEPALIVE_BOUNDS;
+    const keepAliveBounds = {
+      x: validBounds.x,
+      y: validBounds.y,
+      width: Math.max(validBounds.width, DEFAULT_KEEPALIVE_BOUNDS.width),
+      height: Math.max(validBounds.height, DEFAULT_KEEPALIVE_BOUNDS.height),
+    };
+
+    for (const tab of tabs.values()) {
+      if (tab.view.webContents.isDestroyed()) continue;
+      const shouldShow = Boolean(layoutState.visible && layoutState.activeTabId === tab.tabId);
+      try {
+        if (shouldShow) {
+          tab.view.setBounds(validBounds);
+          tab.view.setVisible(true);
+        } else {
+          // Hide without destroying: retain a valid non-zero viewport so SPAs keep running cleanly.
+          tab.view.setVisible(false);
+          tab.view.setBounds(keepAliveBounds);
+        }
+      } catch {
+        // Ignore transient view layout errors.
+      }
+    }
+  }
+
+  function openOAuthPopup(parentSession, url) {
+    const safeUrl = assertAllowedPublicHttpsUrl(url);
+    const popup = new BrowserWindow({
+      parent: win.isDestroyed() ? undefined : win,
+      width: 540,
+      height: 720,
+      autoHideMenuBar: true,
+      title: '账号登录授权',
+      webPreferences: {
+        session: parentSession,
+        nodeIntegration: false,
+        contextIsolation: true,
+        sandbox: true,
+        spellcheck: false,
+      },
+    });
+    const cleanUa = normalizeUserAgent(popup.webContents.getUserAgent());
+    if (cleanUa) popup.webContents.setUserAgent(cleanUa);
+
+    popup.webContents.on('will-navigate', (event, targetUrl) => {
+      try {
+        assertAllowedPublicHttpsUrl(targetUrl);
+      } catch {
+        event.preventDefault();
+      }
+    });
+    popup.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+      try {
+        const cleanNested = assertAllowedPublicHttpsUrl(nestedUrl);
+        popup.loadURL(cleanNested).catch(() => {});
+      } catch {
+        // Blocked non-HTTPS or local URL.
+      }
+      return { action: 'deny' };
+    });
+
+    oauthPopups.add(popup);
+    popup.on('closed', () => oauthPopups.delete(popup));
+    popup.loadURL(safeUrl).catch(() => {});
+    return popup;
+  }
+
+  function createOrReuseTab({ tabId, url, profileKey, siteId, activate, bounds }) {
+    const cleanTabId = String(tabId || '').trim();
+    if (!cleanTabId) throw new Error('缺少标签页 ID');
+    const safeUrl = url ? assertAllowedPublicHttpsUrl(url) : '';
+    const safeProfile = sanitizeProfileKey(profileKey || (siteId ? `${siteId}-default` : 'default'));
+
+    let tab = tabs.get(cleanTabId);
+    if (!tab || tab.view.webContents.isDestroyed()) {
+      const ses = getOrCreateSession(safeProfile);
+      const view = new WebContentsView({
+        webPreferences: {
+          session: ses,
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          spellcheck: false,
+          backgroundThrottling: true,
+        },
+      });
+      const wc = view.webContents;
+      const cleanUa = normalizeUserAgent(wc.getUserAgent());
+      if (cleanUa) wc.setUserAgent(cleanUa);
+
+      tab = {
+        tabId: cleanTabId,
+        siteId: String(siteId || ''),
+        profileKey: safeProfile,
+        view,
+        session: ses,
+        lastUrl: safeUrl,
+        lastTitle: String(siteId || '新标签页'),
+        activeTasks: 0,
+        debuggerAttached: false,
+      };
+      tabs.set(cleanTabId, tab);
+      webContentsIdToTabId.set(wc.id, cleanTabId);
+
+      // Security: allow only public HTTPS navigations.
+      wc.on('will-navigate', (event, targetUrl) => {
+        try {
+          assertAllowedPublicHttpsUrl(targetUrl);
+        } catch {
+          event.preventDefault();
+        }
+      });
+
+      // Allow OAuth popups (keeping window.opener intact with same session), redirect regular links into current tab.
+      wc.setWindowOpenHandler(({ url: targetUrl }) => {
+        try {
+          const cleanTarget = assertAllowedPublicHttpsUrl(targetUrl);
+          if (isOAuthHost(cleanTarget)) {
+            return {
+              action: 'allow',
+              overrideBrowserWindowOptions: {
+                parent: win.isDestroyed() ? undefined : win,
+                width: 540,
+                height: 720,
+                autoHideMenuBar: true,
+                title: '账号登录授权',
+                webPreferences: {
+                  session: ses,
+                  nodeIntegration: false,
+                  contextIsolation: true,
+                  sandbox: true,
+                  spellcheck: false,
+                },
+              },
+            };
+          }
+          wc.loadURL(cleanTarget).catch(() => {});
+        } catch {
+          // Block unsafe targets.
+        }
+        return { action: 'deny' };
+      });
+
+      wc.on('did-create-window', (childWindow) => {
+        try {
+          const ua = normalizeUserAgent(childWindow.webContents.getUserAgent());
+          if (ua) childWindow.webContents.setUserAgent(ua);
+          childWindow.webContents.on('will-navigate', (event, targetUrl) => {
+            try { assertAllowedPublicHttpsUrl(targetUrl); } catch { event.preventDefault(); }
+          });
+          childWindow.webContents.setWindowOpenHandler(({ url: nestedUrl }) => {
+            try {
+              const cleanNested = assertAllowedPublicHttpsUrl(nestedUrl);
+              childWindow.loadURL(cleanNested).catch(() => {});
+            } catch {
+              // Blocked non-HTTPS or local URL.
+            }
+            return { action: 'deny' };
+          });
+          oauthPopups.add(childWindow);
+          childWindow.on('closed', () => oauthPopups.delete(childWindow));
+        } catch {
+          // Ignore popup cleanup failure.
+        }
+      });
+
+      wc.on('did-start-loading', () => {
+        emitTabEvent({ tabId: cleanTabId, type: 'loading', loading: true, snapshot: snapshotTab(tab) });
+      });
+      wc.on('did-stop-loading', () => {
+        tab.lastUrl = wc.getURL() || tab.lastUrl;
+        tab.lastTitle = wc.getTitle() || tab.lastTitle;
+        emitTabEvent({ tabId: cleanTabId, type: 'loading', loading: false, snapshot: snapshotTab(tab) });
+      });
+      wc.on('did-finish-load', () => {
+        tab.lastUrl = wc.getURL() || tab.lastUrl;
+        tab.lastTitle = wc.getTitle() || tab.lastTitle;
+        emitTabEvent({ tabId: cleanTabId, type: 'loaded', snapshot: snapshotTab(tab) });
+      });
+      wc.on('did-navigate', (_e, navUrl) => {
+        tab.lastUrl = navUrl;
+        emitTabEvent({ tabId: cleanTabId, type: 'navigated', url: navUrl, snapshot: snapshotTab(tab) });
+      });
+      wc.on('did-navigate-in-page', (_e, navUrl) => {
+        tab.lastUrl = navUrl;
+        emitTabEvent({ tabId: cleanTabId, type: 'navigated', url: navUrl, snapshot: snapshotTab(tab) });
+      });
+      wc.on('page-title-updated', (_e, title) => {
+        tab.lastTitle = title;
+        emitTabEvent({ tabId: cleanTabId, type: 'title', title, snapshot: snapshotTab(tab) });
+      });
+      wc.on('render-process-gone', (_e, details) => {
+        emitTabEvent({ tabId: cleanTabId, type: 'crashed', reason: details?.reason || 'crashed' });
+      });
+      wc.debugger.on('detach', () => {
+        tab.debuggerAttached = false;
+      });
+
+      win.contentView.addChildView(view);
+      view.setVisible(false);
+      view.setBounds(DEFAULT_KEEPALIVE_BOUNDS);
+      if (safeUrl) {
+        wc.loadURL(safeUrl).catch((error) => {
+          logError?.('web-browser:loadURL', error);
+        });
+      }
+    } else if (safeUrl && !tab.view.webContents.getURL()) {
+      tab.view.webContents.loadURL(safeUrl).catch(() => {});
+    }
+
+    if (bounds) {
+      const parsed = sanitizeBounds(bounds);
+      if (parsed) layoutState.bounds = parsed;
+    }
+    if (activate) {
+      layoutState.activeTabId = cleanTabId;
+      layoutState.visible = true;
+    }
+    applyLayout();
+    return snapshotTab(tab);
+  }
+
+  function closeTab(tabId) {
+    const tab = tabs.get(tabId);
+    if (!tab) return false;
+    tabs.delete(tabId);
+    if (layoutState.activeTabId === tabId) {
+      layoutState.activeTabId = '';
+    }
+    try {
+      const wc = tab.view.webContents;
+      webContentsIdToTabId.delete(wc.id);
+      if (!wc.isDestroyed()) {
+        if (wc.debugger.isAttached()) {
+          try { wc.debugger.detach(); } catch {}
+        }
+        try { win.contentView.removeChildView(tab.view); } catch {}
+        wc.close({ waitForBeforeUnload: false });
+      }
+    } catch (error) {
+      logError?.('web-browser:closeTab', error);
+    }
+    // Reject any armed download captures for this tab.
+    for (const [captureId, entry] of downloadCaptures.entries()) {
+      if (entry.tabId === tabId && !entry.settled) {
+        clearTimeout(entry.timer);
+        entry.settled = true;
+        downloadCaptures.delete(captureId);
+        entry.reject(new Error('标签页已关闭，下载取消'));
+      }
+    }
+    applyLayout();
+    return true;
+  }
+
+  async function ensureDebugger(tab) {
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed()) throw new Error('目标浏览器标签页已关闭');
+    if (!wc.debugger.isAttached()) {
+      wc.debugger.attach('1.3');
+      tab.debuggerAttached = true;
+    }
+    return wc.debugger;
+  }
+
+  async function runCdpInput(tab, payload) {
+    const dbg = await ensureDebugger(tab);
+    const action = String(payload?.action || '');
+    if (action === 'click') {
+      const x = Math.round(Number(payload.x));
+      const y = Math.round(Number(payload.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('无效的点击坐标');
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', clickCount: 1 });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      return { ok: true };
+    }
+    if (action === 'type') {
+      const text = String(payload.text || '');
+      await dbg.sendCommand('Input.insertText', { text });
+      return { ok: true };
+    }
+    if (action === 'key') {
+      const key = String(payload.key || 'Enter');
+      const code = String(payload.code || (key === 'Enter' ? 'Enter' : key === 'Backspace' ? 'Backspace' : key === 'Escape' ? 'Escape' : key));
+      const modifiers = Number(payload.modifiers || 0);
+      const windowsVirtualKeyCode = Number(
+        payload.keyCode ||
+          (key === 'Enter' ? 13 : key === 'Backspace' ? 8 : key === 'Escape' ? 27 : key === 'a' || key === 'A' ? 65 : 0),
+      );
+      await dbg.sendCommand('Input.dispatchKeyEvent', {
+        type: 'rawKeyDown',
+        key,
+        code,
+        modifiers,
+        windowsVirtualKeyCode,
+        nativeVirtualKeyCode: windowsVirtualKeyCode,
+      });
+      if (key === 'Enter' && modifiers === 0) {
+        await dbg.sendCommand('Input.dispatchKeyEvent', {
+          type: 'char',
+          text: '\r',
+          unmodifiedText: '\r',
+          key: 'Enter',
+          code: 'Enter',
+          windowsVirtualKeyCode: 13,
+        });
+      }
+      await dbg.sendCommand('Input.dispatchKeyEvent', {
+        type: 'keyUp',
+        key,
+        code,
+        modifiers,
+        windowsVirtualKeyCode,
+        nativeVirtualKeyCode: windowsVirtualKeyCode,
+      });
+      return { ok: true };
+    }
+    if (action === 'set-files') {
+      const files = Array.isArray(payload.files) ? payload.files.map(String).filter(Boolean) : [];
+      if (!files.length) throw new Error('缺少待上传的文件路径');
+      // Only permit files created under our controlled temp upload root.
+      const resolvedUploadRoot = path.resolve(tempUploadRoot);
+      for (const file of files) {
+        const resolved = path.resolve(file);
+        if (!resolved.startsWith(resolvedUploadRoot + path.sep) || !fs.existsSync(resolved)) {
+          throw new Error('仅允许上传画布生成的临时参考文件');
+        }
+      }
+      const selector = String(payload.selector || 'input[type="file"]');
+      await dbg.sendCommand('DOM.enable');
+      const expr = `(() => {
+        const list = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
+        if (!list.length) return null;
+        const preferred = list.find((el) => /image|video|\*/i.test(el.getAttribute('accept') || '')) || list[list.length - 1];
+        return preferred;
+      })()`;
+      const evalRes = await dbg.sendCommand('Runtime.evaluate', { expression: expr, returnByValue: false });
+      const objectId = evalRes?.result?.objectId;
+      if (!objectId) throw new Error(`未找到文件上传控件（${selector}）`);
+      try {
+        await dbg.sendCommand('DOM.setFileInputFiles', { files, objectId });
+        // Dispatch change/input events in case the site relies on synthetic listeners.
+        await dbg.sendCommand('Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: `function() {
+            this.dispatchEvent(new Event('input', { bubbles: true }));
+            this.dispatchEvent(new Event('change', { bubbles: true }));
+          }`,
+        });
+      } finally {
+        await dbg.sendCommand('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+      return { ok: true, count: files.length };
+    }
+    throw new Error(`不支持的 CDP 输入动作：${action}`);
+  }
+
+  // Register IPC handlers (all gated by trusted(event)).
+  ipcMain.handle('browser:open-tab', (event, payload) => {
+    trusted(event);
+    return createOrReuseTab(payload || {});
+  });
+
+  ipcMain.handle('browser:close-tab', (event, payload) => {
+    trusted(event);
+    return closeTab(String(payload?.tabId || ''));
+  });
+
+  ipcMain.handle('browser:list-tabs', (event) => {
+    trusted(event);
+    return Array.from(tabs.values()).map(snapshotTab);
+  });
+
+  ipcMain.handle('browser:set-layout', (event, payload) => {
+    trusted(event);
+    if (typeof payload?.visible === 'boolean') layoutState.visible = payload.visible;
+    if (typeof payload?.activeTabId === 'string') layoutState.activeTabId = payload.activeTabId;
+    if (payload?.bounds) {
+      const parsed = sanitizeBounds(payload.bounds);
+      if (parsed) layoutState.bounds = parsed;
+    }
+    applyLayout();
+    return { ok: true };
+  });
+
+  ipcMain.handle('browser:navigate', async (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(String(payload?.tabId || ''));
+    if (!tab || tab.view.webContents.isDestroyed()) throw new Error('标签页不存在');
+    const safeUrl = assertAllowedPublicHttpsUrl(payload?.url);
+    await tab.view.webContents.loadURL(safeUrl);
+    return snapshotTab(tab);
+  });
+
+  ipcMain.handle('browser:control', (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(String(payload?.tabId || ''));
+    if (!tab || tab.view.webContents.isDestroyed()) throw new Error('标签页不存在');
+    const wc = tab.view.webContents;
+    const action = String(payload?.action || '');
+    if (action === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
+    else if (action === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
+    else if (action === 'reload') wc.reload();
+    else if (action === 'stop') wc.stop();
+    else if (action === 'focus') wc.focus();
+    else if (action === 'zoom') {
+      const factor = Math.max(0.5, Math.min(2.0, Number(payload?.zoomFactor) || 1));
+      wc.setZoomFactor(factor);
+    } else if (action === 'oauth-popup' && payload?.url) {
+      openOAuthPopup(tab.session, payload.url);
+    }
+    return snapshotTab(tab);
+  });
+
+  ipcMain.handle('browser:set-task-active', (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(String(payload?.tabId || ''));
+    if (!tab || tab.view.webContents.isDestroyed()) return { ok: false };
+    const active = Boolean(payload?.active);
+    tab.activeTasks = Math.max(0, tab.activeTasks + (active ? 1 : -1));
+    try {
+      tab.view.webContents.setBackgroundThrottling(tab.activeTasks === 0);
+    } catch {
+      // Ignore if unsupported.
+    }
+    return { ok: true, activeTasks: tab.activeTasks };
+  });
+
+  ipcMain.handle('browser:eval', async (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(String(payload?.tabId || ''));
+    if (!tab || tab.view.webContents.isDestroyed()) throw new Error('标签页不存在或已关闭');
+    const script = String(payload?.script || '');
+    if (!script) return null;
+    return await tab.view.webContents.executeJavaScript(script, true);
+  });
+
+  ipcMain.handle('browser:cdp-input', async (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(String(payload?.tabId || ''));
+    if (!tab || tab.view.webContents.isDestroyed()) throw new Error('标签页不存在或已关闭');
+    return await runCdpInput(tab, payload);
+  });
+
+  ipcMain.handle('browser:write-temp-files', async (event, payload) => {
+    trusted(event);
+    const files = Array.isArray(payload?.files) ? payload.files : [];
+    if (!files.length) throw new Error('没有可写入的参考文件');
+    const dir = path.join(tempUploadRoot, crypto.randomUUID());
+    fs.mkdirSync(dir, { recursive: true });
+    const paths = [];
+    for (let i = 0; i < files.length; i++) {
+      const item = files[i];
+      if (!item || typeof item.base64 !== 'string') throw new Error('无效的文件数据');
+      const buf = Buffer.from(item.base64, 'base64');
+      if (buf.byteLength > MAX_UPLOAD_FILE_BYTES) throw new Error('单个参考图超过 40MB 限制');
+      const safeName = sanitizeFilename(item.name || `ref-${i + 1}.png`, `ref-${i + 1}.png`);
+      const target = path.join(dir, `${i + 1}-${safeName}`);
+      await fs.promises.writeFile(target, buf);
+      paths.push(target);
+    }
+    return { dir, paths };
+  });
+
+  ipcMain.handle('browser:cleanup-temp-files', async (event, payload) => {
+    trusted(event);
+    const dir = String(payload?.dir || '');
+    if (!dir) return { ok: true };
+    const resolvedRoot = path.resolve(tempUploadRoot);
+    const resolvedDir = path.resolve(dir);
+    if (!resolvedDir.startsWith(resolvedRoot + path.sep)) return { ok: false };
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
+    return { ok: true };
+  });
+
+  ipcMain.handle('browser:arm-download', (event, payload) => {
+    trusted(event);
+    const tabId = String(payload?.tabId || '');
+    const timeoutMs = Math.max(5000, Math.min(180000, Number(payload?.timeoutMs) || 45000));
+    const captureId = crypto.randomUUID();
+    let resolveFn;
+    let rejectFn;
+    const promise = new Promise((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    // Prevent unhandled rejection if caller never awaits or aborts.
+    promise.catch(() => {});
+    const entry = {
+      captureId,
+      tabId,
+      createdAt: Date.now(),
+      promise,
+      resolve: resolveFn,
+      reject: rejectFn,
+      claimed: false,
+      settled: false,
+      timer: setTimeout(() => {
+        if (entry.settled) return;
+        entry.settled = true;
+        downloadCaptures.delete(captureId);
+        rejectFn(new Error('等待网页文件下载超时'));
+      }, timeoutMs),
+    };
+    downloadCaptures.set(captureId, entry);
+    return { captureId };
+  });
+
+  ipcMain.handle('browser:wait-download', async (event, payload) => {
+    trusted(event);
+    const captureId = String(payload?.captureId || '');
+    const entry = downloadCaptures.get(captureId);
+    if (!entry) throw new Error('下载接管任务不存在或已过期');
+    return await entry.promise;
+  });
+
+  ipcMain.handle('browser:cancel-download', (event, payload) => {
+    trusted(event);
+    const captureId = String(payload?.captureId || '');
+    const entry = downloadCaptures.get(captureId);
+    if (entry && !entry.settled) {
+      clearTimeout(entry.timer);
+      entry.settled = true;
+      downloadCaptures.delete(captureId);
+      entry.reject(new Error('下载已取消'));
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('browser:session-fetch', async (event, payload) => {
+    trusted(event);
+    const safeUrl = assertAllowedPublicHttpsUrl(payload?.url);
+    const safeProfile = sanitizeProfileKey(payload?.profileKey || 'default');
+    const ses = getOrCreateSession(safeProfile);
+    const timeoutMs = Math.max(5000, Math.min(180000, Number(payload?.timeoutMs) || 60000));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const headers = {};
+      if (payload?.headers && typeof payload.headers === 'object') {
+        for (const [k, v] of Object.entries(payload.headers)) {
+          if (typeof v === 'string' && /^(?:accept|referer|origin)$/i.test(k)) {
+            headers[k] = v;
+          }
+        }
+      }
+      const response = await ses.fetch(safeUrl, {
+        method: 'GET',
+        redirect: 'follow',
+        headers,
+        signal: controller.signal,
+      });
+      if (!response.ok) {
+        throw new Error(`拉取网页生成资源失败（HTTP ${response.status}）`);
+      }
+      const contentLength = Number(response.headers.get('content-length') || 0);
+      if (contentLength > MAX_FETCH_BYTES) {
+        throw new Error('生成资源体积超过 260MB 限制');
+      }
+      const arrayBuffer = await response.arrayBuffer();
+      if (arrayBuffer.byteLength > MAX_FETCH_BYTES) {
+        throw new Error('生成资源体积超过 260MB 限制');
+      }
+      const buf = Buffer.from(arrayBuffer);
+      const mimeType = (response.headers.get('content-type') || '').split(';')[0].trim() || guessMimeFromFilename(new URL(safeUrl).pathname);
+      return {
+        ok: true,
+        status: response.status,
+        mimeType,
+        dataBase64: buf.toString('base64'),
+        bytes: buf.byteLength,
+      };
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  ipcMain.handle('browser:check-cookies', async (event, payload) => {
+    trusted(event);
+    const safeProfile = sanitizeProfileKey(payload?.profileKey || 'default');
+    const domains = Array.isArray(payload?.domains) ? payload.domains.map(String).filter(Boolean) : [];
+    const authCookieNames = Array.isArray(payload?.authCookieNames) ? payload.authCookieNames.map((n) => String(n).toLowerCase()) : [];
+    const ses = getOrCreateSession(safeProfile);
+    let cookieCount = 0;
+    let hasAuthCookie = false;
+    for (const domain of domains) {
+      try {
+        const list = await ses.cookies.get({ domain });
+        cookieCount += list.length;
+        if (
+          authCookieNames.length &&
+          list.some((cookie) => authCookieNames.some((pattern) => cookie.name.toLowerCase().includes(pattern)) && Boolean(cookie.value))
+        ) {
+          hasAuthCookie = true;
+        }
+      } catch {
+        // Ignore single-domain query error.
+      }
+    }
+    return { cookieCount, hasAuthCookie };
+  });
+
+  function hideAll() {
+    layoutState.visible = false;
+    applyLayout();
+  }
+
+  function destroyAll() {
+    for (const [captureId, entry] of downloadCaptures.entries()) {
+      clearTimeout(entry.timer);
+      entry.settled = true;
+      downloadCaptures.delete(captureId);
+      entry.reject(new Error('应用正在退出'));
+    }
+    for (const popup of Array.from(oauthPopups)) {
+      try { if (!popup.isDestroyed()) popup.destroy(); } catch {}
+    }
+    oauthPopups.clear();
+    for (const tabId of Array.from(tabs.keys())) {
+      closeTab(tabId);
+    }
+    try { fs.rmSync(tempUploadRoot, { recursive: true, force: true }); } catch {}
+    try { fs.rmSync(tempDownloadRoot, { recursive: true, force: true }); } catch {}
+  }
+
+  return { hideAll, destroyAll };
+}
+
+module.exports = {
+  createWebBrowserManager,
+  assertAllowedPublicHttpsUrl,
+  isPrivateOrLocalHost,
+  sanitizeProfileKey,
+  normalizeUserAgent,
+};

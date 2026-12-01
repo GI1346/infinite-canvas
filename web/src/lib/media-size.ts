@@ -1,3 +1,5 @@
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+
 export const mediaScaleOptions = ["1k", "2k", "4k", "auto"] as const;
 export const mediaRatioOptions = [
     { value: "1:1", width: 1, height: 1 },
@@ -200,6 +202,10 @@ const MODEL_VIDEO_DURATION_RANGES: Record<string, VideoDurationRange> = {
 };
 
 export function videoDurationRangeForModel(modelName: string | undefined, apiFormat?: string): VideoDurationRange {
+    if (isWebChannelModel(modelName)) {
+        const webMeta = getWebModelMeta(modelName);
+        if (webMeta?.videoDurationRange) return webMeta.videoDurationRange;
+    }
     const raw = String(modelName || "").trim().toLowerCase();
     if (apiFormat === "sand") return { min: 4, max: 30 };
     if (raw && MODEL_VIDEO_DURATION_RANGES[raw]) return MODEL_VIDEO_DURATION_RANGES[raw];
@@ -299,6 +305,12 @@ export function formatVideoResolutionLabel(value: string) {
 }
 
 export function videoResolutionStopsForModel(modelName: string | undefined, apiFormat?: string): VideoResolutionStop[] {
+    if (isWebChannelModel(modelName)) {
+        const webMeta = getWebModelMeta(modelName);
+        if (webMeta?.videoResolutions?.length) {
+            return webMeta.videoResolutions.map((value) => ({ value, label: formatVideoResolutionLabel(value) }));
+        }
+    }
     const raw = String(modelName || "").trim().toLowerCase();
     let tiers: readonly string[] | undefined;
 

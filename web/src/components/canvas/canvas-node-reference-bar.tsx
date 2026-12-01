@@ -22,6 +22,7 @@ export function CanvasNodeReferenceBar({
     fontSize,
     imageNumbers,
     onlyNonImages = false,
+    excludeText = false,
 }: {
     nodeId: string;
     nodes: CanvasNodeData[];
@@ -33,6 +34,7 @@ export function CanvasNodeReferenceBar({
     fontSize?: number;
     imageNumbers?: ReadonlyMap<string, number>;
     onlyNonImages?: boolean;
+    excludeText?: boolean;
 }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -60,12 +62,22 @@ export function CanvasNodeReferenceBar({
         }
         setDragged(null);
     };
+    const isTextReference = (node: CanvasNodeData) =>
+        node.type === CanvasNodeType.Text || getNodeDefinition(node.type)?.resource?.(node)?.kind === "text";
+    const isImageReference = (node: CanvasNodeData) =>
+        node.type === CanvasNodeType.Image || getNodeDefinition(node.type)?.resource?.(node)?.kind === "image";
+
     const filmstrip = imageNumbers !== undefined;
     const referenceById = filmstrip ? new Map(references.map((reference) => [reference.id, reference])) : null;
-    const shown = filmstrip
+    const textEntries = filmstrip ? references.filter(({ node }) => isTextReference(node)) : [];
+    const textNumbers = new Map(textEntries.map((entry, index) => [entry.id, index + 1]));
+    const imageEntries = filmstrip
         ? Array.from(imageNumbers.keys()).flatMap((id) => referenceById?.get(id) ?? [])
+        : [];
+    const shown = filmstrip
+        ? [...textEntries, ...imageEntries]
         : onlyNonImages
-          ? references.filter(({ node }) => node.type !== CanvasNodeType.Image && getNodeDefinition(node.type)?.resource?.(node)?.kind !== "image")
+          ? references.filter(({ node }) => !isImageReference(node) && (!excludeText || !isTextReference(node)))
           : references;
     if ((filmstrip || onlyNonImages) && !shown.length) return null;
     return (
@@ -86,9 +98,19 @@ export function CanvasNodeReferenceBar({
                         key={sourceNodeId + ":" + node.id}
                         data-reference-node-id={node.id}
                         draggable={Boolean(onReorder)}
-                        title={onQuickMention ? (onReorder ? "单击快捷 @ 引用，拖动调整顺序" : "单击快捷 @ 引用") : onReorder ? "拖动调整参考顺序" : undefined}
+                        title={
+                            textNumbers.has(node.id)
+                                ? "已自动作为提示词运行（悬停预览，无需 @）"
+                                : onQuickMention
+                                  ? onReorder
+                                      ? "单击快捷 @ 引用，拖动调整顺序"
+                                      : "单击快捷 @ 引用"
+                                  : onReorder
+                                    ? "拖动调整参考顺序"
+                                    : undefined
+                        }
                         className="shrink-0"
-                        style={{ cursor: onQuickMention ? "pointer" : onReorder ? "grab" : undefined, opacity: dragged === node.id ? 0.5 : 1 }}
+                        style={{ cursor: textNumbers.has(node.id) ? (onReorder ? "grab" : "default") : onQuickMention ? "pointer" : onReorder ? "grab" : undefined, opacity: dragged === node.id ? 0.5 : 1 }}
                         onDragStart={(event) => {
                             event.stopPropagation();
                             if (!onReorder) {
@@ -118,7 +140,13 @@ export function CanvasNodeReferenceBar({
                             setDragged(null);
                         }}
                     >
-                        <ReferenceItem node={node} imageNumber={imageNumbers?.get(node.id)} onQuickMention={onQuickMention} onRemove={() => onDisconnect?.(sourceNodeId, nodeId)} />
+                        <ReferenceItem
+                            node={node}
+                            imageNumber={imageNumbers?.get(node.id)}
+                            textNumber={textNumbers.get(node.id)}
+                            onQuickMention={onQuickMention}
+                            onRemove={() => onDisconnect?.(sourceNodeId, nodeId)}
+                        />
                     </div>
                 ))}
                 {!filmstrip && onStartSelection && (
@@ -142,20 +170,25 @@ function ReferenceItem({
     onRemove,
     onQuickMention,
     imageNumber,
+    textNumber,
 }: {
     node: CanvasNodeData;
     imageNumber?: number;
+    textNumber?: number;
     onQuickMention?: (node: CanvasNodeData) => void;
     onRemove: () => void;
 }) {
     const { t } = useTranslation();
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
+    const colorTheme = useThemeStore((state) => state.theme);
+    const theme = canvasThemes[colorTheme];
+    const previewBg = colorTheme === "dark" ? "rgba(18, 21, 26, 0.97)" : "rgba(255, 255, 255, 0.98)";
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const [hoverRect, setHoverRect] = useState<DOMRect | null>(null);
     const triggerRef = useRef<HTMLButtonElement>(null);
     useEffect(() => () => setHoverRect(null), []);
     const resource = getNodeDefinition(node.type)?.resource?.(node);
     const content = node.metadata?.content || resource?.url;
+    const textContent = (resource?.text || node.metadata?.content || node.metadata?.prompt || "").trim();
     const thumbnail = previewUrlFor(node.metadata?.storageKey) || content;
     const Icon =
         resource?.kind === "image" || node.type === CanvasNodeType.Image
@@ -195,6 +228,98 @@ function ReferenceItem({
         </button>
     );
     const frame = { background: theme.toolbar.activeBg, borderColor: theme.toolbar.border };
+    if (textNumber !== undefined) {
+        const previewWidth = 280;
+        const previewLeft = hoverRect
+            ? Math.min(Math.max(12 + previewWidth / 2, hoverRect.left + hoverRect.width / 2), window.innerWidth - 12 - previewWidth / 2)
+            : 0;
+        const showBelow = hoverRect ? hoverRect.top < 200 : false;
+        const previewTop = hoverRect ? (showBelow ? hoverRect.bottom + 10 : hoverRect.top - 10) : 0;
+        const displayPreviewText = textContent || node.title || t("canvas.references.empty");
+        return (
+            <div
+                data-reference-text-tile
+                className="group relative size-[52px] shrink-0 overflow-hidden rounded-xl border border-black/10 transition-colors hover:border-[#37d39b] motion-safe:transition motion-safe:hover:scale-105 dark:border-white/12 dark:hover:border-[#37d39b]"
+                style={{ background: frame.background }}
+                onMouseLeave={() => setHoverRect(null)}
+            >
+                <button
+                    ref={triggerRef}
+                    type="button"
+                    aria-label={`预览文${textNumber} ${node.title || "文本"}`}
+                    className="grid size-full place-items-center overflow-hidden rounded-[inherit]"
+                    style={{ color: theme.node.text }}
+                    onMouseEnter={() => {
+                        const rect = triggerRef.current?.getBoundingClientRect();
+                        if (rect) setHoverRect(rect);
+                    }}
+                    onDragStart={() => setHoverRect(null)}
+                    onClick={(event) => {
+                        event.stopPropagation();
+                    }}
+                >
+                    <FileText className="size-5 opacity-80" />
+                </button>
+                <span className="pointer-events-none absolute left-0 top-0 rounded-br-lg bg-black/75 px-1.5 py-0.5 font-mono text-[10px] font-bold text-[#37d39b] backdrop-blur-sm">
+                    文{textNumber}
+                </span>
+                {remove}
+                {hoverRect && typeof document !== "undefined"
+                    ? createPortal(
+                          <div
+                              data-reference-hover-preview
+                              data-reference-text-preview
+                              data-canvas-overlay
+                              data-canvas-no-zoom
+                              data-canvas-shortcuts-ignore
+                              className="pointer-events-none fixed z-[1350] w-[280px]"
+                              style={{
+                                  left: previewLeft,
+                                  top: previewTop,
+                                  transform: showBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)",
+                              }}
+                          >
+                              <div
+                                  className="bf-spring-pop rounded-2xl border p-3 shadow-2xl backdrop-blur-md"
+                                  style={{
+                                      background: previewBg,
+                                      color: theme.node.text,
+                                      borderColor: theme.node.stroke,
+                                  }}
+                              >
+                                  <div
+                                      className="h-[118px] overflow-hidden whitespace-pre-wrap break-words text-xs leading-[19.5px] opacity-90"
+                                      style={{
+                                          display: "-webkit-box",
+                                          WebkitLineClamp: 6,
+                                          WebkitBoxOrient: "vertical",
+                                      }}
+                                  >
+                                      {displayPreviewText}
+                                  </div>
+                                  <div
+                                      className="mt-2 flex items-center justify-between gap-2 border-t pt-2 text-[11px]"
+                                      style={{ borderColor: theme.node.stroke }}
+                                  >
+                                      <span className="min-w-0 truncate opacity-65">
+                                          {node.title || `文${textNumber}`}
+                                          {textContent ? ` · 共 ${textContent.length} 字` : ""}
+                                      </span>
+                                      <span
+                                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                                          style={{ background: theme.accent.soft, color: theme.accent.base }}
+                                      >
+                                          自动提示词
+                                      </span>
+                                  </div>
+                              </div>
+                          </div>,
+                          document.body,
+                      )
+                    : null}
+            </div>
+        );
+    }
     if (imageNumber !== undefined) {
         const previewWidth = 240;
         const previewLeft = hoverRect
@@ -236,31 +361,37 @@ function ReferenceItem({
                               data-canvas-overlay
                               data-canvas-no-zoom
                               data-canvas-shortcuts-ignore
-                              className="bf-spring-pop pointer-events-none fixed z-[1350] w-[240px] rounded-2xl border p-2 shadow-2xl backdrop-blur-md"
+                              className="pointer-events-none fixed z-[1350] w-[240px]"
                               style={{
                                   left: previewLeft,
                                   top: previewTop,
                                   transform: showBelow ? "translate(-50%, 0)" : "translate(-50%, -100%)",
-                                  background: theme.node.panel,
-                                  color: theme.node.text,
-                                  borderColor: theme.node.stroke,
                               }}
                           >
-                              <div className="flex max-h-56 items-center justify-center overflow-hidden rounded-xl bg-black/15">
-                                  <img src={content} alt={node.title} className="max-h-56 w-full object-contain" />
-                              </div>
-                              <div className="mt-1.5 flex items-center justify-between gap-2 px-0.5">
-                                  <span className="min-w-0 truncate text-xs font-medium" style={{ color: theme.node.text }}>
-                                      {node.title || `图${imageNumber}`}
-                                  </span>
-                                  {onQuickMention && (
-                                      <span
-                                          className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
-                                          style={{ background: theme.accent.soft, color: theme.accent.base }}
-                                      >
-                                          点击 @
+                              <div
+                                  className="bf-spring-pop rounded-2xl border p-2 shadow-2xl backdrop-blur-md"
+                                  style={{
+                                      background: previewBg,
+                                      color: theme.node.text,
+                                      borderColor: theme.node.stroke,
+                                  }}
+                              >
+                                  <div className="flex max-h-56 items-center justify-center overflow-hidden rounded-xl bg-black/15">
+                                      <img src={content} alt={node.title} className="max-h-56 w-full object-contain" />
+                                  </div>
+                                  <div className="mt-1.5 flex items-center justify-between gap-2 px-0.5">
+                                      <span className="min-w-0 truncate text-xs font-medium" style={{ color: theme.node.text }}>
+                                          {node.title || `图${imageNumber}`}
                                       </span>
-                                  )}
+                                      {onQuickMention && (
+                                          <span
+                                              className="shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium"
+                                              style={{ background: theme.accent.soft, color: theme.accent.base }}
+                                          >
+                                              点击 @
+                                          </span>
+                                      )}
+                                  </div>
                               </div>
                           </div>,
                           document.body,
@@ -293,5 +424,12 @@ function ReferencePreview({ node, content }: { node: CanvasNodeData; content?: s
     if ((resource?.kind === "image" || node.type === CanvasNodeType.Image) && content) return <img src={content} alt={node.title} className="max-h-52 w-72 rounded-lg object-contain" />;
     if ((resource?.kind === "video" || node.type === CanvasNodeType.Video) && content) return <video src={content} className="max-h-52 w-72 rounded-lg" muted controls />;
     if ((resource?.kind === "audio" || node.type === CanvasNodeType.Audio) && content) return <audio src={content} className="w-72" controls />;
-    return <div className="max-h-52 w-72 overflow-auto whitespace-pre-wrap text-sm">{resource?.text || node.metadata?.content || node.metadata?.prompt || node.title || t("canvas.references.empty")}</div>;
+    return (
+        <div
+            className="h-[118px] w-[264px] overflow-hidden whitespace-pre-wrap break-words text-xs leading-[19.5px]"
+            style={{ display: "-webkit-box", WebkitLineClamp: 6, WebkitBoxOrient: "vertical" }}
+        >
+            {resource?.text || node.metadata?.content || node.metadata?.prompt || node.title || t("canvas.references.empty")}
+        </div>
+    );
 }

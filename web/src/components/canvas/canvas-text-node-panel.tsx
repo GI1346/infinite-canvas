@@ -7,6 +7,7 @@ import { reasoningEffortLabel } from "@/components/text-settings-panel";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { orderReferenceNodes } from "@/lib/canvas/canvas-resource-references";
 import { useAssetStore, type TextAsset } from "@/stores/use-asset-store";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type ReasoningEffort } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { stopWorkflowControlDrag } from "./workflow-node-interactions";
@@ -116,13 +117,17 @@ export function CanvasTextNodePanel({
         setSavedPrompt(true);
     };
 
+    const hasUpstreamText = useMemo(
+        () => flattenGenerationInputs(inputs).some((input) => input.type === "text" && Boolean(input.text?.trim())),
+        [inputs],
+    );
     const composerPlaceholder = outputMode === "list"
-        ? (bodyText
-            ? "已读取上方正文，可补充多维表格拆解要求（留空则按正文+参考图直接拆表），@ 可引用上游节点"
-            : "输入策划或拆解要求（@ 可引用上游图片/文本），生成后自动在右侧输出多维表格")
-        : (bodyText
-            ? "已有正文：输入润色、修改或继续分析指令（留空可直接按正文+参考图生成），@ 可引用上游节点"
-            : "输入提示词或分析要求（@ 可引用上游图片、文本或组），结果写入当前节点");
+        ? (bodyText || hasUpstreamText
+            ? "已读取上游/当前文本，可补充多维表格拆解要求（留空可直接按文本+参考图拆表），@ 可引用图片"
+            : "输入策划或拆解要求（@ 可引用上游图片），生成后自动在右侧输出多维表格")
+        : (bodyText || hasUpstreamText
+            ? "已自动读取上游/当前文本，可直接点「生成」或补充修改要求，@ 可引用参考图"
+            : "输入提示词或分析要求（@ 可引用上游图片或组），结果写入当前节点");
 
     const reorderReferences = isRunning ? undefined : (nextOrder: string[]) => patch({ referenceNodeOrder: nextOrder });
     const headerBtnClass = "inline-flex h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 text-[11px] font-medium transition hover:brightness-110 disabled:pointer-events-none disabled:opacity-40";
@@ -142,7 +147,7 @@ export function CanvasTextNodePanel({
             embedded
             compact={!large}
             expanded={large}
-            fontSize={large ? 16 : 12}
+            fontSize={large ? 18 : 16}
             placeholder={composerPlaceholder}
             ariaLabel="文本节点配置提示词"
             onChange={(composerContent) => patch({ composerContent })}
@@ -286,7 +291,7 @@ export function CanvasTextNodePanel({
 
             {(large || !collapsed) && (
                 <>
-                    {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
+                    {connectedNodes.length > 0 ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
                     <div data-canvas-no-zoom className={large ? "min-h-0 min-w-0 flex-1" : "min-w-0"} onMouseDown={stopWorkflowControlDrag}>
                         {renderEditor(large)}
                     </div>
@@ -320,9 +325,9 @@ export function CanvasTextNodePanel({
                                 />
                             </div>
                             <div className="flex shrink-0 items-center gap-px rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
-                                <ReasoningParameter value={reasoningEffort} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ reasoningEffort: next })} />
+                                <ReasoningParameter value={reasoningEffort} disabled={isRunning || isWebChannelModel(config.model)} title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义推理强度" : undefined} displayOverride={isWebChannelModel(config.model) ? "默认" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ reasoningEffort: next })} />
                                 {outputMode === "text" && (
-                                    <TextCountParameter value={textCount} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ textCount: next })} />
+                                    <TextCountParameter value={isWebChannelModel(config.model) ? 1 : textCount} disabled={isRunning || isWebChannelModel(config.model)} title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义数量" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ textCount: next })} />
                                 )}
                             </div>
                             <button
@@ -355,12 +360,12 @@ export function CanvasTextNodePanel({
     );
 }
 
-function ReasoningParameter({ value, disabled, fixedZoom, onChange }: { value: ReasoningEffort; disabled: boolean; fixedZoom?: number; onChange: (effort: ReasoningEffort) => void }) {
+function ReasoningParameter({ value, disabled, title, displayOverride, fixedZoom, onChange }: { value: ReasoningEffort; disabled: boolean; title?: string; displayOverride?: string; fixedZoom?: number; onChange: (effort: ReasoningEffort) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const index = Math.max(0, REASONING_OPTIONS.findIndex((item) => item === value));
+    const index = Math.max(0, REASONING_OPTIONS.indexOf(value));
     const current = REASONING_OPTIONS[index] || "auto";
     return (
-        <ParameterMenu label="推理" ariaLabel="推理强度" value={reasoningEffortLabel(current)} disabled={disabled} fixedZoom={fixedZoom}>
+        <ParameterMenu label="推理" ariaLabel="推理强度" title={title} value={displayOverride ?? reasoningEffortLabel(current)} disabled={disabled} fixedZoom={fixedZoom}>
             {() => (
                 <CapsuleSlider
                     theme={theme}
@@ -381,11 +386,11 @@ function ReasoningParameter({ value, disabled, fixedZoom, onChange }: { value: R
     );
 }
 
-function TextCountParameter({ value, disabled, fixedZoom, onChange }: { value: number; disabled: boolean; fixedZoom?: number; onChange: (count: number) => void }) {
+function TextCountParameter({ value, disabled, title, fixedZoom, onChange }: { value: number; disabled: boolean; title?: string; fixedZoom?: number; onChange: (count: number) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const clamped = Math.max(1, Math.min(15, Math.floor(Number(value) || 1)));
     return (
-        <ParameterMenu label="数量" ariaLabel="生成文本条数" value={`${clamped}条`} disabled={disabled} fixedZoom={fixedZoom}>
+        <ParameterMenu label="数量" ariaLabel="生成文本条数" title={title} value={`${clamped}条`} disabled={disabled} fixedZoom={fixedZoom}>
             {() => (
                 <CapsuleSlider
                     theme={theme}

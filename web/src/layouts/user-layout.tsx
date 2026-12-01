@@ -9,6 +9,7 @@ import { useThemeStore } from "@/stores/use-theme-store";
 import "./workspace.css";
 
 import { CanvasAssistantDock } from "@/components/agent/canvas-assistant-dock";
+import { CanvasBrowserLayer } from "@/components/canvas/canvas-browser-layer";
 import { AppTopNav } from "@/components/layout/app-top-nav";
 import { useAutoPairQuotes } from "@/hooks/use-auto-pair-quotes";
 import { useDeepSeekHarness } from "@/hooks/use-deepseek-harness";
@@ -48,7 +49,14 @@ export default function UserLayout({ children }: { children: ReactNode }) {
     const projectPage = /^\/canvas\/[^/]+/.test(pathname);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
 
-    if (!projectPage) return <HomeWorkspace>{children}</HomeWorkspace>;
+    if (!projectPage) {
+        return (
+            <HomeWorkspace>
+                {children}
+                <CanvasBrowserLayer />
+            </HomeWorkspace>
+        );
+    }
 
     return (
         <div className="flex h-dvh overflow-hidden bg-background text-foreground">
@@ -57,6 +65,7 @@ export default function UserLayout({ children }: { children: ReactNode }) {
                 <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
             </div>
             <CanvasAssistantDock />
+            <CanvasBrowserLayer />
         </div>
     );
 }

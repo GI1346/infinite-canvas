@@ -15,7 +15,7 @@ type NodeActions = {
     copyContent: () => void;
 };
 
-export function CanvasNodeContextMenu({ menu, canCaptureVideoFrame, onCreateCharacterRecipe, canGroup, canUngroup, onClose, onCaptureVideoFrame, onDuplicate, onGroup, onUngroup, onDelete, actions }: { menu: ContextMenuState; canCaptureVideoFrame: boolean; onCreateCharacterRecipe?: () => void; canGroup?: boolean; canUngroup?: boolean; onClose: () => void; onCaptureVideoFrame: (position: VideoFramePosition) => void; onDuplicate: () => void; onGroup?: () => void; onUngroup?: () => void; onDelete: () => void; actions?: NodeActions }) {
+export function CanvasNodeContextMenu({ menu, selectedCount = 1, canCaptureVideoFrame, onCreateCharacterRecipe, canGroup, canUngroup, onClose, onCaptureVideoFrame, onDuplicate, onGroup, onUngroup, onDelete, actions }: { menu: ContextMenuState; selectedCount?: number; canCaptureVideoFrame: boolean; onCreateCharacterRecipe?: () => void; canGroup?: boolean; canUngroup?: boolean; onClose: () => void; onCaptureVideoFrame: (position: VideoFramePosition) => void; onDuplicate: () => void; onGroup?: () => void; onUngroup?: () => void; onDelete: () => void; actions?: NodeActions }) {
     const { t } = useTranslation();
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const ref = useRef<HTMLDivElement>(null);
@@ -46,6 +46,12 @@ export function CanvasNodeContextMenu({ menu, canCaptureVideoFrame, onCreateChar
             onPointerDown={(event) => event.stopPropagation()}
             onMouseDown={(event) => event.stopPropagation()}
         >
+            {menu.type === "node" && selectedCount > 1 ? (
+                <div className="mb-1 flex items-center justify-between border-b px-2.5 py-1.5 text-[11px] font-medium" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }}>
+                    <span>批量操作</span>
+                    <span className="rounded-full px-1.5 py-0.5 text-[10px]" style={{ background: theme.accent.soft, color: theme.accent.base }}>已选 {selectedCount} 项</span>
+                </div>
+            ) : null}
             {onCreateCharacterRecipe && <MenuButton icon={<Drama size={16} />} label="角色三合一合成" onClick={onCreateCharacterRecipe} />}
             {canCaptureVideoFrame ? (
                 <>

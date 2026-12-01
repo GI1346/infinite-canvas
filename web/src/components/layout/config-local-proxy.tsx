@@ -33,7 +33,7 @@ export function ConfigLocalProxy() {
         <section className="rounded-lg border border-stone-200 p-3 dark:border-stone-800" data-desktop-network>
             <div className="flex items-center gap-2 text-sm font-semibold"><Network className="size-4" />桌面内置网络转发 · 已自动启用</div>
             <p className="mt-2 text-xs text-stone-500">在渠道中填写中转地址和自己的密钥即可使用，无需安装 Node.js、运行命令或配置本地代理。升级前保存的手动代理设置不影响桌面版。</p>
-            <p className="mt-2 text-xs text-stone-500">使用系统网络及系统代理，保持证书校验。此功能处理浏览器跨域，不是 VPN；中转停服、密钥或余额问题仍会返回实际错误。</p>
+            <p className="mt-2 text-xs text-stone-500">自动适配直连与系统代理 / VPN，并在开关 VPN 或切换网络时自动容错，保持证书校验。此功能处理浏览器跨域；中转停服、密钥或余额问题仍会返回实际错误。</p>
             <Button className="mt-3" icon={<Wifi className="size-4" />} loading={testing} onClick={() => void testProxy()}>检查内置转发服务</Button>
         </section>
     );

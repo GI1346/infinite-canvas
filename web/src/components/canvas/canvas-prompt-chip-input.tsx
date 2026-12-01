@@ -10,6 +10,7 @@ import { isImeComposing, isPlainEnterKey } from "@/lib/keyboard-event";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { CanvasImagePreviewDialog } from "@/components/canvas/canvas-image-preview-dialog";
+import { CanvasMentionSpringList } from "@/components/canvas/canvas-mention-spring-list";
 import type { AssistantDraftSelection } from "@/lib/canvas/assistant-inline-references";
 
 type Props = {
@@ -94,7 +95,8 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
     const candidates = useMemo(() => {
         if (!mention) return [];
         const query = mention.query.trim().toLowerCase();
-        const available = mentionNodeIds?.length ? activeReferences.filter((item) => !item.id.startsWith("model:") && mentionNodeIds.includes(item.nodeId)) : activeReferences;
+        const nonTextReferences = activeReferences.filter((item) => item.kind !== "text");
+        const available = mentionNodeIds?.length ? nonTextReferences.filter((item) => !item.id.startsWith("model:") && mentionNodeIds.includes(item.nodeId)) : nonTextReferences;
         if (!query) return available;
         return available.filter((item) => `${item.label} ${item.mentionLabel || ""} ${item.title} ${item.kind} ${item.text || ""}`.toLowerCase().includes(query));
     }, [mention, activeReferences, mentionNodeIds]);
@@ -160,6 +162,7 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
         setHoverImage(null);
         if (onReferenceSelect?.(reference)) { closeMention(); emit(serializeEditor(editor)); return; }
         const chip = createReferenceChip(reference, theme, setImagePreview, showReferenceTitle);
+        chip.classList.add("bf-mention-chip-pop");
         const space = document.createTextNode(" ");
         const selection = window.getSelection();
         const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
@@ -211,7 +214,7 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
     return (
         <div className={`relative w-full ${containerClassName || ""}`}>
             {showPlaceholder && placeholder ? (
-                <div className="pointer-events-none absolute left-3 top-2 text-sm leading-5" style={{ color: theme.node.placeholder }}>
+                <div className="pointer-events-none absolute left-3.5 top-2.5 text-base leading-[1.65]" style={{ color: theme.node.placeholder }}>
                     {placeholder}
                 </div>
             ) : null}
@@ -280,7 +283,7 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
                             setActiveIndex((index) => (index - 1 + candidates.length) % candidates.length);
                             return;
                         }
-                        if (event.key === "Enter") {
+                        if (event.key === "Enter" || event.key === "Tab") {
                             event.preventDefault();
                             insertReference(candidates[Math.min(activeIndex, candidates.length - 1)]);
                             return;
@@ -304,7 +307,7 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
                 onBlur={() => { rememberSelection(); window.setTimeout(closeMention, 120); }}
             />
             {mention && candidates.length ? (
-                <MentionMenu rect={mention.rect} references={candidates} activeIndex={Math.min(activeIndex, candidates.length - 1)} theme={theme} onSelect={insertReference} showTitle={showReferenceTitle} onImageHover={showHover} onImageLeave={hideHover} />
+                <MentionMenu rect={mention.rect} references={candidates} activeIndex={Math.min(activeIndex, candidates.length - 1)} onActiveIndex={setActiveIndex} theme={theme} onSelect={insertReference} showTitle={showReferenceTitle} onImageHover={showHover} onImageLeave={hideHover} />
             ) : null}
             {hoverImage && createPortal(<div data-canvas-overlay data-canvas-no-zoom data-canvas-shortcuts-ignore data-reference-image-preview className="fixed z-[1500] flex flex-col gap-2 rounded-xl border p-3 shadow-2xl" style={{ width: Math.min(360, window.innerWidth - 24), left: clamp(hoverImage.rect.right + 10 + 360 <= window.innerWidth ? hoverImage.rect.right + 10 : hoverImage.rect.left - 370, 12, Math.max(12, window.innerWidth - 372)), top: clamp(hoverImage.rect.top, 12, Math.max(12, window.innerHeight - 380)), background: theme.node.panel, color: theme.node.text, borderColor: theme.node.stroke }} onMouseEnter={keepHover} onMouseLeave={hideHover} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.preventDefault()} onWheel={(event) => event.stopPropagation()}>
                 <img src={hoverImage.reference.previewUrl} alt={hoverImage.reference.title} draggable={false} className="h-72 w-full object-contain" />
@@ -315,7 +318,7 @@ export function CanvasPromptChipInput({ value, references, mentionNodeIds, onCha
     );
 }
 
-function MentionMenu({ rect, references, activeIndex, theme, onSelect, showTitle, onImageHover, onImageLeave }: { rect: DOMRect | null; references: CanvasResourceReference[]; activeIndex: number; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onSelect: (reference: CanvasResourceReference) => void; showTitle?: boolean; onImageHover: (reference: CanvasResourceReference, element: HTMLElement) => void; onImageLeave: () => void }) {
+function MentionMenu({ rect, references, activeIndex, onActiveIndex, theme, onSelect, showTitle, onImageHover, onImageLeave }: { rect: DOMRect | null; references: CanvasResourceReference[]; activeIndex: number; onActiveIndex: (index: number) => void; theme: (typeof canvasThemes)[keyof typeof canvasThemes]; onSelect: (reference: CanvasResourceReference) => void; showTitle?: boolean; onImageHover: (reference: CanvasResourceReference, element: HTMLElement) => void; onImageLeave: () => void }) {
     const selectedRef = useRef(false);
     const activeItemRef = useRef<HTMLButtonElement | null>(null);
 
@@ -331,8 +334,8 @@ function MentionMenu({ rect, references, activeIndex, theme, onSelect, showTitle
 
     const stopCanvasInteraction = (event: PointerEvent | MouseEvent) => event.stopPropagation();
 
-    const menuWidth = 256;
-    const maxMenuHeight = 224;
+    const menuWidth = 308;
+    const maxMenuHeight = 264;
     const gap = 6;
     const anchor = rect || new DOMRect(16, 16, 0, 0);
     const left = clamp(anchor.left, 8, window.innerWidth - menuWidth - 8);
@@ -344,20 +347,32 @@ function MentionMenu({ rect, references, activeIndex, theme, onSelect, showTitle
             data-canvas-resource-mention-menu="true"
             data-canvas-overlay
             data-canvas-no-zoom
-            className="bf-spring-pop fixed z-[1100] max-h-56 w-64 overflow-y-auto rounded-xl border p-1 shadow-2xl backdrop-blur-md"
-            style={{ left, top, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
+            className="bf-spring-pop fixed z-[1100] flex w-[308px] flex-col overflow-hidden rounded-xl border p-1.5 shadow-2xl backdrop-blur-md"
+            style={{ left, top, maxHeight: maxMenuHeight, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onPointerDown={stopCanvasInteraction}
             onMouseDown={stopCanvasInteraction}
             onClick={(event) => event.stopPropagation()}
         >
+            <CanvasMentionSpringList
+                activeIndex={activeIndex}
+                itemCount={references.length}
+                highlightBackground={theme.accent.soft}
+                highlightBorder={theme.node.activeStroke + "40"}
+                maxHeight={250}
+                ariaLabel="引用资源列表"
+            >
             {references.map((reference, index) => (
                 <button
                     key={reference.id}
                     ref={index === activeIndex ? activeItemRef : undefined}
+                    data-mention-option
                     type="button"
-                    className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition"
-                    style={{ background: index === activeIndex ? theme.toolbar.activeBg : "transparent", color: index === activeIndex ? theme.toolbar.activeText : theme.node.text }}
-                    onMouseEnter={(event) => onImageHover(reference, event.currentTarget)}
+                    role="option"
+                    aria-selected={index === activeIndex}
+                    className="flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left transition-colors"
+                    style={{ background: "transparent", color: theme.node.text }}
+                    onPointerMove={() => { if (index !== activeIndex) onActiveIndex(index); }}
+                    onMouseEnter={(event) => { onActiveIndex(index); onImageHover(reference, event.currentTarget); }}
                     onMouseLeave={onImageLeave}
                     onPointerDown={(event) => {
                         event.preventDefault();
@@ -372,11 +387,12 @@ function MentionMenu({ rect, references, activeIndex, theme, onSelect, showTitle
                 >
                     <ReferencePreview reference={reference} />
                     <span className="min-w-0 flex-1">
-                        <span className="block truncate font-medium">{showTitle ? reference.mentionLabel || reference.title : reference.label}</span>
-                        {(!showTitle || reference.mentionLabel || reference.text) && <span className="block truncate opacity-65">{reference.text || reference.title}</span>}
+                        <span className="block truncate text-[15px] font-semibold leading-[1.35]">{showTitle ? reference.mentionLabel || reference.title : reference.label}</span>
+                        {(!showTitle || reference.mentionLabel || reference.text) && <span className="block truncate text-[13px] leading-[1.35] opacity-65">{reference.text || reference.title}</span>}
                     </span>
                 </button>
             ))}
+            </CanvasMentionSpringList>
         </div>,
         document.body,
     );
@@ -410,18 +426,20 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
         image.src = reference.previewUrl;
         image.alt = reference.title;
         image.draggable = false;
-        image.className = "size-[1em] shrink-0 rounded-[2px] object-cover";
+        image.className = "size-[1.05em] shrink-0 rounded-[3px] object-cover";
         wrapper.className = showTitle
             ? "mx-px inline-flex h-[1em] items-center gap-[0.15em] whitespace-nowrap align-middle leading-none"
-            : "mx-0.5 inline-flex h-[1.25em] items-center gap-1 whitespace-nowrap rounded px-1 align-middle leading-none";
+            : "mx-0.5 inline-flex h-[1.42em] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 align-middle leading-none";
         if (!showTitle) {
-            wrapper.style.background = theme.glass.inset;
+            wrapper.style.background = theme.accent.soft;
+            wrapper.style.borderColor = `${theme.node.activeStroke}55`;
             wrapper.style.color = theme.node.text;
+        } else {
+            wrapper.style.borderColor = theme.node.stroke;
         }
-        wrapper.style.borderColor = theme.node.stroke;
         wrapper.appendChild(image);
         const label = document.createElement("span");
-        label.className = "leading-none";
+        label.className = "font-medium leading-none";
         label.textContent = showTitle ? `@${reference.mentionLabel || reference.title}` : truncateChipTitle(reference.title || reference.label, 5);
         wrapper.appendChild(label);
         wrapper.addEventListener("click", (event) => {
@@ -432,11 +450,11 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
     } else {
         wrapper.className = showTitle
             ? "mx-px inline-flex h-6 max-w-40 items-center justify-center overflow-hidden rounded-md border px-1 text-xs leading-none align-middle"
-            : "mx-0.5 inline-flex h-[1.25em] max-w-40 items-center justify-center overflow-hidden rounded border px-1 leading-none align-middle";
-        Object.assign(wrapper.style, { background: showTitle ? theme.toolbar.panel : theme.glass.inset, borderColor: theme.node.stroke, color: theme.node.text } as CSSProperties);
+            : "mx-0.5 inline-flex h-[1.42em] max-w-48 items-center justify-center overflow-hidden rounded-md border px-2 leading-none align-middle";
+        Object.assign(wrapper.style, { background: showTitle ? theme.toolbar.panel : theme.accent.soft, borderColor: showTitle ? theme.node.stroke : `${theme.node.activeStroke}55`, color: theme.node.text } as CSSProperties);
         wrapper.title = reference.text || reference.title;
         const text = document.createElement("span");
-        text.className = "block truncate leading-none";
+        text.className = "block truncate font-medium leading-none";
         text.textContent = showTitle ? reference.title : truncateChipTitle(reference.title || reference.text || reference.label, 5);
         wrapper.appendChild(text);
     }

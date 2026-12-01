@@ -1,7 +1,7 @@
 const { app, BrowserWindow, dialog, shell, ipcMain, session, net, clipboard, nativeImage, nativeTheme } = require('electron');
 const http = require('node:http');
 const { pipeline } = require('node:stream/promises');
-const { createNetworkProxy, createElectronNetFetch } = require('./network.cjs');
+const { createNetworkProxy, createSmartElectronFetch } = require('./network.cjs');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
@@ -10,6 +10,7 @@ const harnessReferences = require('./harness-references.cjs').createHarnessRefer
 const { prepareStorage, writeJson, resetFile } = require('./storage.cjs');
 const { snapshotApi, restoreApi } = require('./storage-renderer.cjs');
 const webUpdate = require('./web-update.cjs');
+const { createWebBrowserManager } = require('./web-browser.cjs');
 const legacy = path.join(app.getPath('appData'), 'Infinite Canvas DXOS');
 // The chosen install directory, NOT the downloaded installer's location.
 const installDirectory = app.isPackaged ? path.dirname(app.getPath('exe')) : __dirname;
@@ -42,9 +43,24 @@ function versionNumber(value) {
   return clean;
 }
 
+let smartFetch;
+
+async function resilientElectronFetch(url, options) {
+  try {
+    return await net.fetch(url, options);
+  } catch (error) {
+    const directSession = await smartFetch?.ensureDirectSession?.().catch(() => null);
+    if (directSession && typeof directSession.fetch === 'function') {
+      try { return await directSession.fetch(url, options); } catch {}
+    }
+    try { return await globalThis.fetch(url, options); } catch {}
+    throw error;
+  }
+}
+
 // 下载到本地文件并持续上报进度；GitHub Release 的附件会 302 到 S3，net.fetch 自动跟随。
 async function downloadFile(url, target, onProgress, headers) {
-  const response = await net.fetch(url, { redirect: 'follow', headers });
+  const response = await resilientElectronFetch(url, { redirect: 'follow', headers });
   if (!response.ok || !response.body) throw new Error(`下载失败（HTTP ${response.status}）`);
   const total = Number(response.headers.get('content-length') || 0);
   const file = fs.createWriteStream(target);
@@ -72,7 +88,7 @@ async function downloadFile(url, target, onProgress, headers) {
 async function downloadAsset(clean, name, target, onProgress) {
   const candidates = [{ url: `https://github.com/GI1346/infinite-canvas/releases/download/v${clean}/${name}`, headers: undefined }];
   try {
-    const meta = await net.fetch(`https://api.github.com/repos/GI1346/infinite-canvas/releases/tags/v${clean}`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'blinkflow' } });
+    const meta = await resilientElectronFetch(`https://api.github.com/repos/GI1346/infinite-canvas/releases/tags/v${clean}`, { headers: { Accept: 'application/vnd.github+json', 'User-Agent': 'blinkflow' } });
     if (meta.ok) {
       const asset = (await meta.json()).assets?.find((item) => item.name === name);
       if (asset?.url) candidates.push({ url: asset.url, headers: { Accept: 'application/octet-stream', 'User-Agent': 'blinkflow' } });
@@ -85,7 +101,7 @@ async function downloadAsset(clean, name, target, onProgress) {
   }
   throw lastError;
 }
-let server, harness, harnessWindow, harnessOpening, harnessBridge, harnessProjectId, quitting = false, allowClose = false;
+let server, harness, harnessWindow, harnessOpening, harnessBridge, harnessProjectId, webBrowser, quitting = false, allowClose = false;
 let harnessBridgePromise = null;
 const harnessRequests = new Map();
 let harnessModels = null;
@@ -114,6 +130,8 @@ else {
     app.setPath('crashDumps', path.join(dataDirectory, 'CrashDumps'));
     app.setPath('downloads', path.join(dataDirectory, 'Downloads'));
     app.commandLine.appendSwitch('disk-cache-dir', path.join(profile, 'Cache'));
+    // Avoid UDP/QUIC drops over Clash/WireGuard/TUN VPNs; keep standard TCP TLS.
+    app.commandLine.appendSwitch('disable-quic');
   } catch (error) {
     storageReady = false;
     dialog.showErrorBox('存储初始化失败', String(error.message || error));
@@ -132,7 +150,8 @@ else {
   process.on('unhandledRejection', (reason) => { logMainError('unhandledRejection', reason); });
   app.whenReady().then(async () => {
     if (!storageReady) return;
-    const network = createNetworkProxy({ origin, token: crypto.randomBytes(24).toString('hex'), fetch: createElectronNetFetch(net), version: app.getVersion() });
+    smartFetch = createSmartElectronFetch({ net, session });
+    const network = createNetworkProxy({ origin, token: crypto.randomBytes(24).toString('hex'), fetch: smartFetch, version: app.getVersion() });
     // Stable loopback origin preserves IndexedDB/localforage across restarts and upgrades.
     server = http.createServer((req, res) => {
       if (network.handle(req, res)) return;
@@ -149,6 +168,7 @@ else {
         fs.createReadStream(file).on('error', () => { res.statusCode = 500; res.end(); }).pipe(res);
       } catch { res.writeHead(400); res.end(); }
     });
+    server.requestTimeout = 0;
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(17456, '127.0.0.1', () => { server.removeListener('error', reject); resolve(); });
@@ -161,6 +181,7 @@ else {
     const trusted = (event) => {
       if (event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || new URL(event.senderFrame.url).origin !== origin) throw new Error('无效的存储操作来源');
     };
+    webBrowser = createWebBrowserManager({ win, dataDirectory, trusted, logError: logMainError });
     ipcMain.on('network:info', (event) => {
       try { trusted(event); event.returnValue = { proxyUrl: network.proxyUrl }; }
       catch { event.returnValue = null; }
@@ -385,13 +406,50 @@ else {
       return { canceled: false, filePath: picked.filePath };
     });
 
+    const downloadPrefsFile = path.join(dataDirectory, 'download-prefs.json');
+    const getLastDownloadDir = () => {
+      const fallback = path.join(dataDirectory, 'Downloads');
+      try {
+        if (fs.existsSync(downloadPrefsFile)) {
+          const parsed = JSON.parse(fs.readFileSync(downloadPrefsFile, 'utf8'));
+          if (parsed && typeof parsed.lastDirectory === 'string' && parsed.lastDirectory && fs.existsSync(parsed.lastDirectory)) {
+            return parsed.lastDirectory;
+          }
+        }
+      } catch {}
+      try { fs.mkdirSync(fallback, { recursive: true }); } catch {}
+      return fallback;
+    };
+    const saveLastDownloadDir = (dir) => {
+      if (!dir || typeof dir !== 'string') return;
+      try { fs.writeFileSync(downloadPrefsFile, JSON.stringify({ lastDirectory: dir }, null, 2), 'utf8'); } catch {}
+    };
+
     ipcMain.handle('downloads:images', async (event, files) => {
       trusted(event);
       if (!Array.isArray(files) || files.some((file) => !file || typeof file.name !== 'string' || path.basename(file.name) !== file.name || /[<>:"/\\|?*\x00-\x1f]/.test(file.name) || !(file.data instanceof ArrayBuffer))) throw new Error('无效的图片下载数据');
       if (!files.length) return { canceled: true, count: 0 };
-      const selected = await dialog.showOpenDialog(win, { title: '选择批量图片保存目录', defaultPath: path.join(dataDirectory, 'Downloads'), properties: ['openDirectory', 'createDirectory'] });
+      const lastDir = getLastDownloadDir();
+      if (files.length === 1) {
+        const file = files[0];
+        const ext = path.extname(file.name).replace(/^\./, '').toLowerCase();
+        const filters = ext ? [{ name: `${ext.toUpperCase()} 图片`, extensions: [ext] }, { name: '所有文件', extensions: ['*'] }] : undefined;
+        const picked = await dialog.showSaveDialog(win, {
+          title: '选择图片保存位置',
+          defaultPath: path.join(lastDir, file.name),
+          filters,
+        });
+        if (picked.canceled || !picked.filePath) return { canceled: true, count: 0 };
+        await fs.promises.writeFile(picked.filePath, Buffer.from(file.data));
+        const directory = path.dirname(picked.filePath);
+        saveLastDownloadDir(directory);
+        return { canceled: false, count: 1, directory };
+      }
+      const selected = await dialog.showOpenDialog(win, { title: '选择批量图片保存目录', defaultPath: lastDir, properties: ['openDirectory', 'createDirectory'] });
       if (selected.canceled || !selected.filePaths[0]) return { canceled: true, count: 0 };
-      const directory = selected.filePaths[0]; let count = 0;
+      const directory = selected.filePaths[0];
+      saveLastDownloadDir(directory);
+      let count = 0;
       for (const file of files) {
         const parsed = path.parse(file.name); let index = 1, destination = path.join(directory, file.name);
         while (true) {
@@ -453,6 +511,8 @@ else {
       if (result.response !== 1) return false;
       clearing = true;
       try {
+        // Hide/release native browser child views before reloading storage snapshot page.
+        webBrowser?.hideAll();
         // Unload all stores/tasks before taking the authoritative API snapshot.
         await win.loadURL(origin + '/__storage');
         const api = await win.webContents.executeJavaScript(`(${snapshotApi.toString()})()`);
@@ -491,5 +551,5 @@ else {
   app.on('window-all-closed', () => app.quit());
   // 关机 / 注销时不再拦着问，系统会话结束就让它结束。
   app.on('query-session-end', () => { allowClose = true; });
-  app.on('before-quit', () => { quitting = true; harness?.stop(); harnessBridge?.server.close(); server?.close(); });
+  app.on('before-quit', () => { quitting = true; webBrowser?.destroyAll(); harness?.stop(); harnessBridge?.server.close(); server?.close(); });
 }

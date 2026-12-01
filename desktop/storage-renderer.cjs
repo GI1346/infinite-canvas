@@ -14,6 +14,25 @@ const snapshotApi = async () => {
     const value = localStorage.getItem(name);
     if (value !== null) local.push([name, value]);
   }
+  const webChannelKey = 'infinite-canvas:web_channel_store';
+  const webChannelRaw = localStorage.getItem(webChannelKey);
+  if (webChannelRaw) {
+    try {
+      const parsed = JSON.parse(webChannelRaw);
+      if (parsed && parsed.state && parsed.state.sites) {
+        local.push([webChannelKey, JSON.stringify({
+          state: {
+            sites: parsed.state.sites,
+            searchEngine: parsed.state.searchEngine,
+            customBookmarks: parsed.state.customBookmarks,
+          },
+          version: parsed.version ?? 0,
+        })]);
+      }
+    } catch {
+      // Ignore malformed optional web channel metadata.
+    }
+  }
   return { version: 1, local };
 };
 

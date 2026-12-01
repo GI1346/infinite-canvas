@@ -6,8 +6,10 @@ import { useTranslation } from "react-i18next";
 import { ModelPicker } from "@/components/model-picker";
 import { ChannelEditorDrawer } from "@/components/layout/channel-editor-drawer";
 import { ConfigLocalStorage } from "@/components/layout/config-local-storage";
+import { WebChannelsSettingsPanel } from "@/components/layout/web-channels-settings-panel";
 import { exportAppConfig, importAppConfig } from "@/services/config-file";
 import { createModelChannel, modelOptionsFromChannels, normalizeModelOptionValue, selectableModelsByCapability, useConfigStore, type AiConfig, type ConfigTabKey, type ModelCapability, type ModelChannel } from "@/stores/use-config-store";
+import { selectableWebModelsByCapability } from "@/stores/use-web-channel-store";
 
 type ModelGroup = {
     capability: ModelCapability;
@@ -26,7 +28,7 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     const { message } = App.useApp();
     const { t } = useTranslation();
     const configInputRef = useRef<HTMLInputElement>(null);
-    const [activeTab, setActiveTab] = useState<ConfigTabKey>(["channels", "local-storage"].includes(initialTab) ? initialTab : "channels");
+    const [activeTab, setActiveTab] = useState<ConfigTabKey>(["channels", "web-channels", "local-storage"].includes(initialTab) ? initialTab : "channels");
     const [editingChannelId, setEditingChannelId] = useState("");
     const config = useConfigStore((state) => state.config);
     const updateConfig = useConfigStore((state) => state.updateConfig);
@@ -34,14 +36,16 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
     const setConfigDialogOpen = useConfigStore((state) => state.setConfigDialogOpen);
     const clearPromptContinue = useConfigStore((state) => state.clearPromptContinue);
     const editingChannel = config.channels.find((channel) => channel.id === editingChannelId) || config.channels[0] || null;
-    useEffect(() => setActiveTab(["channels", "local-storage"].includes(initialTab) ? initialTab : "channels"), [initialTab]);
+    useEffect(() => setActiveTab(["channels", "web-channels", "local-storage"].includes(initialTab) ? initialTab : "channels"), [initialTab]);
 
     const saveConfig = (nextConfig: AiConfig) => {
         (Object.keys(nextConfig) as Array<keyof AiConfig>).forEach((key) => updateConfig(key, nextConfig[key]));
     };
 
     const finishConfig = () => {
-        const ready = config.channels.some((channel) => channel.baseUrl.trim() && channel.apiKey.trim() && channel.models.length);
+        const ready =
+            config.channels.some((channel) => channel.baseUrl.trim() && channel.apiKey.trim() && channel.models.length) ||
+            selectableWebModelsByCapability().length > 0;
         setConfigDialogOpen(false);
         if (!ready) return;
         message.success(t(shouldPromptContinue ? "config.savedContinue" : "config.saved"));
@@ -123,11 +127,16 @@ export function AppConfigPanel({ showDoneButton = false, initialTab = "channels"
                         ),
                     },
                     {
+                        key: "web-channels",
+                        label: "网页渠道",
+                        children: <WebChannelsSettingsPanel />,
+                    },
+                    {
                         key: "local-storage",
                         label: t("config.tabs.localStorage"),
                         children: <ConfigLocalStorage active={activeTab === "local-storage"} />,
                     },
-                ].filter((item) => section === "all" || (section === "models" ? item.key === "channels" : item.key === "local-storage"))}
+                ].filter((item) => section === "all" || (section === "models" ? item.key === "channels" || item.key === "web-channels" : item.key === "local-storage"))}
             />
             {showDoneButton ? (
                 <div className="mt-4 flex justify-end">

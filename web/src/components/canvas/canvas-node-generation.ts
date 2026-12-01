@@ -45,8 +45,11 @@ export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData
     }
 
     const resourceInputs = orderReferenceNodes(flattenGenerationInputs(inputs).map((input) => ({ ...input, id: input.nodeId })), sourceNode?.metadata?.referenceNodeOrder);
-    let textIndex = 0;
-    const upstreamText = resourceInputs.flatMap((input) => (input.text ? [textBlock(generationLabel("text", textIndex++), input.text)] : [])).join("\n\n");
+    const textInputs = resourceInputs.filter((input) => Boolean(input.text?.trim()));
+    const upstreamText =
+        !prompt.trim() && textInputs.length === 1
+            ? textInputs[0].text!.trim()
+            : textInputs.map((input, index) => textBlock(generationLabel("text", index), input.text!)).join("\n\n");
     const referenceImages = resourceInputs.map((input) => input.image).filter((image): image is ReferenceImage => Boolean(image));
     const referenceVideos = resourceInputs.map((input) => input.video).filter((video): video is ReferenceVideo => Boolean(video));
     const referenceAudios = resourceInputs.map((input) => input.audio).filter((audio): audio is ReferenceAudio => Boolean(audio));

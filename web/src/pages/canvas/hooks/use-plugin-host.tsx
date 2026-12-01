@@ -5,6 +5,8 @@ import { requestEdit, requestGeneration, requestImageQuestion, type AiTextMessag
 import { imageToDataUrl } from "@/services/image-storage";
 import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
 import { modelOptionLabel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
+import { decodeWebChannelModel, isWebChannelModel } from "@/services/web-channels/catalog";
+import { useWebChannelStore } from "@/stores/use-web-channel-store";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { emitCanvasEvent } from "@/lib/canvas/canvas-event-bus";
@@ -61,6 +63,11 @@ export function usePluginHost(params: PluginHostParams) {
         // Open the configuration dialog and throw when AI is not configured, allowing the plugin to handle the error.
         const ensureReady = (config: AiConfig) => {
             if (!isAiConfigReady(config, config.model)) {
+                if (isWebChannelModel(config.model)) {
+                    const decoded = decodeWebChannelModel(config.model);
+                    if (decoded) useWebChannelStore.getState().openBrowser(decoded.siteId);
+                    throw new Error("请先在内置浏览器中登录所选网页渠道账号");
+                }
                 openConfigDialog(true);
                 throw new Error(t("canvas.plugins.aiConfigRequired"));
             }

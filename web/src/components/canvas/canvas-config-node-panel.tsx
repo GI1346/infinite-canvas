@@ -4,6 +4,7 @@ import { ChevronDown, Minimize2, Play, Square } from "lucide-react";
 import { Popover } from "radix-ui";
 import { ConfigProvider } from "antd";
 import { ModelPicker, useCanvasMenuZoom } from "@/components/model-picker";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { orderReferenceNodes } from "@/lib/canvas/canvas-resource-references";
@@ -52,6 +53,7 @@ export function CanvasConfigNodePanel({ node, nodes, inputs, connectedNodes, isR
         return new Map(orderReferenceNodes(images.map(({ nodeId }) => ({ id: nodeId })), referenceOrder).map(({ id }, index) => [id, index + 1]));
     }, [inputs, referenceOrder]);
     const config = { ...global, model: resolveModelForCapability(global, meta.model, "image"), size: meta.size || global.size, quality: meta.quality || global.quality, count: String(meta.count || global.canvasImageCount || global.count) };
+    const isWebModel = isWebChannelModel(config.model);
     const qualityOptions = imageQualityOptions(config.model), quality = imageQualityForModel(config.model, config.quality);
     const compressionEnabled = meta.imageCompressionEnabled === true, compressionResolution = meta.imageCompressionResolution ?? "2k", compressionMaxMb = meta.imageCompressionMaxMb ?? 1;
     const ratio = meta.imageAspectRatio || inferMediaRatio(config.size), resolution = meta.imageResolution || inferMediaScale(config.size);
@@ -78,13 +80,13 @@ export function CanvasConfigNodePanel({ node, nodes, inputs, connectedNodes, isR
     const normalComposerRef = useRef<ConfigComposerHandle>(null);
     const expandedComposerRef = useRef<ConfigComposerHandle>(null);
     const selectReferences = () => { close(); onStartReferenceSelection(node.id); };
-    const editor = (large: boolean) => <CanvasConfigComposer composerRef={large ? expandedComposerRef : normalComposerRef} nodeId={node.id} nodes={nodes} inputs={inputs} connectedNodes={connectedNodes} imageNumbers={imageNumbers} value={value} embedded compact={!large} expanded={large} fontSize={large ? 16 : 12} onChange={(composerContent) => patch({ composerContent })} onRun={isRunning || (!value.trim() && !inputs.length) ? undefined : () => submit(large)} onClose={close} onDisconnectReference={onDisconnectReference} onAddImageReference={onAddImageReference} onStartReferenceSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection(nodeId); }} onReorderReferences={reorderReferences} />;
+    const editor = (large: boolean) => <CanvasConfigComposer composerRef={large ? expandedComposerRef : normalComposerRef} nodeId={node.id} nodes={nodes} inputs={inputs} connectedNodes={connectedNodes} imageNumbers={imageNumbers} value={value} embedded compact={!large} expanded={large} fontSize={large ? 18 : 16} onChange={(composerContent) => patch({ composerContent })} onRun={isRunning || (!value.trim() && !inputs.length) ? undefined : () => submit(large)} onClose={close} onDisconnectReference={onDisconnectReference} onAddImageReference={onAddImageReference} onStartReferenceSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection(nodeId); }} onReorderReferences={reorderReferences} />;
     const badge = { background: theme.accent.soft, color: theme.toolbar.activeText };
     const renderPanel = (large: boolean) => <div data-config-island className={`flex w-full min-w-0 flex-col gap-2 rounded-[20px] border p-2.5 text-sm ${large ? "h-[min(72dvh,760px)]" : ""}`}
         data-expanded={large || undefined} inert={!large && expanded} style={{ ...(large ? { borderColor: theme.glass.border } : { ...canvasGlass(theme), backgroundImage: "none" }), color: theme.node.text }}>
         <GenerationReferenceHeader theme={theme} count={imageNumbers.size} expanded={large} collapsed={collapsed} onSelect={selectReferences} onAddImage={(image) => onAddImageReference(node.id, image)} onOpenPresets={() => setPresetModalOpen(true)} onExpand={() => setExpanded(true)} onCollapse={() => setCollapsed((previous) => !previous)} onClose={close} />
         {(large || !collapsed) && <>
-        {imageNumbers.size ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
+        {connectedNodes.length > 0 ? <CanvasNodeReferenceBar imageNumbers={imageNumbers} nodeId={node.id} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onReorder={reorderReferences} onQuickMention={(refNode) => (large ? expandedComposerRef : normalComposerRef).current?.insertReferenceByNodeId(refNode.id)} /> : null}
         <div data-canvas-no-zoom className={large ? "min-h-0 min-w-0 flex-1" : "min-w-0"} onMouseDown={stopWorkflowControlDrag}>{editor(large)}</div>
         <div data-canvas-no-zoom className="relative z-20 shrink-0 border-t pt-2" style={{ borderColor: theme.node.stroke }} onMouseDown={stopWorkflowControlDrag}>
             <div data-config-dock className="flex min-w-0 flex-wrap items-center gap-1.5">
@@ -92,9 +94,9 @@ export function CanvasConfigNodePanel({ node, nodes, inputs, connectedNodes, isR
                 <div className="min-w-0 flex-1"><ModelPicker className="!h-8 !gap-1 !rounded-xl !px-2 !text-xs" config={config} value={config.model} onChange={(model) => patch({ model, quality: imageQualityForModel(model, config.quality) })} capability="image" groupByChannel="list" menuZoom={large ? 1 : undefined} onMissingConfig={() => { if (large) close(); useConfigStore.getState().openConfigDialog(true); }} fullWidth /></div>
                 <div className="flex shrink-0 items-center gap-px rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
                     <RatioParameter value={ratio} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ imageAspectRatio: next, imageResolution: resolution, size: computeMediaSize(resolution, next) })} />
-                    <ResolutionParameter value={resolution} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ imageResolution: next, imageAspectRatio: ratio, size: computeMediaSize(next, ratio) })} />
-                    <QualityParameter value={quality} options={qualityOptions} disabled={isRunning || !qualityOptions.length} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ quality: next })} />
-                    <CountParameter value={Number(config.count)} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(count) => patch({ count })} />
+                    <ResolutionParameter value={resolution} disabled={isRunning || isWebModel} title={isWebModel ? "网页端账号暂不支持自定义清晰度" : undefined} displayOverride={isWebModel ? "默认" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ imageResolution: next, imageAspectRatio: ratio, size: computeMediaSize(next, ratio) })} />
+                    <QualityParameter value={quality} options={qualityOptions} disabled={isRunning || isWebModel || !qualityOptions.length} title={isWebModel ? "网页端账号暂不支持自定义质量" : undefined} displayOverride={isWebModel ? "默认" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ quality: next })} />
+                    <CountParameter value={isWebModel ? 1 : Number(config.count)} disabled={isRunning || isWebModel} title={isWebModel ? "网页端账号暂不支持自定义数量" : undefined} fixedZoom={large ? 1 : undefined} onChange={(count) => patch({ count })} />
                 </div>
                 <button type="button" aria-label="图片压缩设置" title="图片压缩设置" aria-expanded={compressionOpen} className="relative grid size-8 shrink-0 place-items-center rounded-xl hover:opacity-70" style={compressionOpen ? badge : { color: theme.node.muted }} onClick={() => setCompressionOpen((open) => !open)}><Minimize2 size={15} />{compressionEnabled && <span className="absolute right-1 top-1 size-1.5 rounded-full" style={{ background: theme.accent.base }} />}</button>
                 <button type="button" aria-label={isRunning ? "停止生成" : "生成图片"} title={isRunning ? "停止生成" : "生成图片（Ctrl+Enter）"} disabled={!isRunning && !value.trim() && !inputs.length} onClick={() => isRunning ? onStop(node.id) : submit(large)} className="bf-mag-btn flex h-8 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 text-xs font-semibold shadow-sm disabled:opacity-40" style={{ background: `linear-gradient(135deg, ${theme.accent.base}, #12896a)`, color: "white" }}>
@@ -120,14 +122,14 @@ export function CanvasConfigNodePanel({ node, nodes, inputs, connectedNodes, isR
     </ConfigProvider>;
 }
 
-export function ParameterMenu({ label, ariaLabel, value, disabled, wide, fixedZoom, onOpenChange, children }: { label: string; ariaLabel: string; value: string; disabled?: boolean; wide?: boolean; fixedZoom?: number; onOpenChange?: (open: boolean) => void; children: (close: () => void) => ReactNode }) {
+export function ParameterMenu({ label, ariaLabel, title, value, disabled, wide, fixedZoom, onOpenChange, children }: { label: string; ariaLabel: string; title?: string; value: string; disabled?: boolean; wide?: boolean; fixedZoom?: number; onOpenChange?: (open: boolean) => void; children: (close: () => void) => ReactNode }) {
     const [open, setOpen] = useState(false);
     const { triggerRef, zoom } = useCanvasMenuZoom(open);
     const menuZoom = fixedZoom ?? zoom;
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const changeOpen = (next: boolean) => { setOpen(next); onOpenChange?.(next); };
     return <Popover.Root open={open && !disabled} onOpenChange={changeOpen}>
-        <Popover.Trigger asChild><button ref={triggerRef} type="button" aria-label={ariaLabel} disabled={disabled} data-canvas-no-zoom className="inline-flex h-7 min-w-0 max-w-28 items-center justify-center gap-1 rounded-lg px-2 leading-none transition hover:bg-black/5 focus-visible:outline disabled:opacity-40 dark:hover:bg-white/10" style={{ background: open ? theme.node.panel : "transparent", color: theme.node.text }}><span className="text-[10px]" style={{ color: theme.node.muted }}>{label}</span><span key={value} className="bf-digit-roll truncate font-mono text-[11px] font-semibold">{value}</span><ChevronDown size={10} className="shrink-0 opacity-60" /></button></Popover.Trigger>
+        <Popover.Trigger asChild><button ref={triggerRef} type="button" aria-label={ariaLabel} title={title} disabled={disabled} data-canvas-no-zoom className="inline-flex h-7 min-w-0 max-w-28 items-center justify-center gap-1 rounded-lg px-2 leading-none transition hover:bg-black/5 focus-visible:outline disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent dark:hover:bg-white/10 dark:disabled:hover:bg-transparent" style={{ background: open ? theme.node.panel : "transparent", color: theme.node.text }}><span className="text-[10px]" style={{ color: theme.node.muted }}>{label}</span><span key={value} className="bf-digit-roll truncate font-mono text-[11px] font-semibold">{value}</span><ChevronDown size={10} className="shrink-0 opacity-60" /></button></Popover.Trigger>
         <Popover.Portal><Popover.Content aria-label={`${label}选项`} data-canvas-overlay data-canvas-no-zoom className={`bf-spring-pop z-[1250] max-w-[calc(100vw-24px)] border shadow-xl outline-none ${wide ? "rounded-2xl p-3" : "rounded-xl p-2.5"}`} style={{ width: wide ? 340 : 252, zoom: menuZoom, background: theme.node.panel, color: theme.node.text, borderColor: theme.node.stroke }} align="center" sideOffset={8 * menuZoom} collisionPadding={12} updatePositionStrategy="always" onEscapeKeyDown={(event) => { if (event.target instanceof HTMLElement && event.target.hasAttribute("data-custom-ratio-input")) event.preventDefault(); }} onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>{children(() => changeOpen(false))}</Popover.Content></Popover.Portal>
     </Popover.Root>;
 }
@@ -165,11 +167,11 @@ function RatioParameter({ value, disabled, fixedZoom, onChange }: { value: strin
     );
 }
 
-function ResolutionParameter({ value, disabled, fixedZoom, onChange }: { value: string; disabled: boolean; fixedZoom?: number; onChange: (resolution: string) => void }) {
+function ResolutionParameter({ value, disabled, title, displayOverride, fixedZoom, onChange }: { value: string; disabled: boolean; title?: string; displayOverride?: string; fixedZoom?: number; onChange: (resolution: string) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const index = Math.max(0, mediaScaleOptions.findIndex((item) => item === value));
     const current = mediaScaleOptions[index] || mediaScaleOptions[0];
-    return <ParameterMenu label="清晰度" ariaLabel="生成配置分辨率" value={value === "auto" ? "自动" : value.toUpperCase()} disabled={disabled} fixedZoom={fixedZoom}>{() => (
+    return <ParameterMenu label="清晰度" ariaLabel="生成配置分辨率" title={title} value={displayOverride ?? (value === "auto" ? "自动" : value.toUpperCase())} disabled={disabled} fixedZoom={fixedZoom}>{() => (
         <CapsuleSlider
             theme={theme}
             title="清晰度"
@@ -187,12 +189,12 @@ function ResolutionParameter({ value, disabled, fixedZoom, onChange }: { value: 
     )}</ParameterMenu>;
 }
 
-function QualityParameter({ value, options, disabled, fixedZoom, onChange }: { value: string; options: string[]; disabled: boolean; fixedZoom?: number; onChange: (quality: string) => void }) {
+function QualityParameter({ value, options, disabled, title, displayOverride, fixedZoom, onChange }: { value: string; options: string[]; disabled: boolean; title?: string; displayOverride?: string; fixedZoom?: number; onChange: (quality: string) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const list = options.length ? options : [value || "auto"];
     const index = Math.max(0, list.findIndex((item) => item === value));
     const current = list[index] || value || "auto";
-    return <ParameterMenu label="质量" ariaLabel="生成配置质量" value={value} disabled={disabled} fixedZoom={fixedZoom}>{() => (
+    return <ParameterMenu label="质量" ariaLabel="生成配置质量" title={title} value={displayOverride ?? value} disabled={disabled} fixedZoom={fixedZoom}>{() => (
         <CapsuleSlider
             theme={theme}
             title="生成质量"
@@ -210,10 +212,10 @@ function QualityParameter({ value, options, disabled, fixedZoom, onChange }: { v
     )}</ParameterMenu>;
 }
 
-function CountParameter({ value, disabled, fixedZoom, onChange }: { value: number; disabled: boolean; fixedZoom?: number; onChange: (value: number) => void }) {
+function CountParameter({ value, disabled, title, fixedZoom, onChange }: { value: number; disabled: boolean; title?: string; fixedZoom?: number; onChange: (value: number) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const clamped = Math.max(1, Math.min(15, Math.floor(Number(value) || 1)));
-    return <ParameterMenu label="数量" ariaLabel="生成配置数量" value={`${clamped}张`} disabled={disabled} fixedZoom={fixedZoom}>{() => (
+    return <ParameterMenu label="数量" ariaLabel="生成配置数量" title={title} value={`${clamped}张`} disabled={disabled} fixedZoom={fixedZoom}>{() => (
         <CapsuleSlider
             theme={theme}
             title="生成数量"

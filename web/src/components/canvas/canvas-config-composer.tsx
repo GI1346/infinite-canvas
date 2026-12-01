@@ -17,6 +17,7 @@ import { isImeComposing } from "@/lib/keyboard-event";
 import type { CanvasNodeData } from "@/types/canvas";
 import type { GalleryImage } from "@/pages/gallery/gallery-data";
 import { CanvasReferenceImagePicker } from "./canvas-reference-image-picker";
+import { CanvasMentionSpringList } from "./canvas-mention-spring-list";
 
 type CanvasConfigComposerProps = {
     nodeId: string;
@@ -76,12 +77,25 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
         const imageNumber = input.type === "image" ? imageNumbers?.get(input.nodeId) : undefined;
         return imageNumber === undefined ? resourceLabel(input, inputs) : t("canvas.composer.resources.image", { index: imageNumber });
     }, [imageNumbers, inputs, t]);
+    const hasUpstreamText = useMemo(
+        () => inputs.some((input) => input.type === "text" || (input.type === "group" && input.children.some((child) => child.type === "text"))),
+        [inputs],
+    );
+    const mentionableInputs = useMemo(
+        () =>
+            inputs.filter((input) => {
+                if (input.type === "text") return false;
+                if (input.type === "group") return input.children.some((child) => child.type !== "text");
+                return true;
+            }),
+        [inputs],
+    );
     const candidates = useMemo(() => {
         if (!mention) return [];
         const query = (mention.query || "").trim().toLowerCase();
-        if (!query) return inputs;
-        return inputs.filter((input) => `${getResourceLabel(input)} ${input.title} ${input.type === "group" ? "" : input.text || ""}`.toLowerCase().includes(query));
-    }, [getResourceLabel, inputs, mention]);
+        if (!query) return mentionableInputs;
+        return mentionableInputs.filter((input) => `${getResourceLabel(input)} ${input.title} ${input.type === "group" ? "" : input.text || ""}`.toLowerCase().includes(query));
+    }, [getResourceLabel, mention, mentionableInputs]);
 
     useEffect(() => {
         if (document.activeElement === editorRef.current) return;
@@ -139,6 +153,7 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
         } else if (!selection?.rangeCount || !editor.contains(selection.anchorNode)) placeCaretAtEnd(editor);
         removeActiveMention();
         const chip = createReferenceChip(input, referenceById.has(input.nodeId) ? inputs : [...inputs, input], theme, setImagePreview, fontSize);
+        chip.classList.add("bf-mention-chip-pop");
         const space = document.createTextNode(" ");
         const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
         if (range) {
@@ -205,11 +220,8 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
                 <Button size="small" type="text" className="!h-7 !w-7 !min-w-7 !p-0" icon={<X className="size-3.5" />} onClick={onClose} />
             </div>}
             {!embedded && <CanvasNodeReferenceBar nodeId={nodeId} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} onReorder={onReorderReferences} onQuickMention={(refNode) => { const direct = referenceById.get(refNode.id); if (direct) insertReference(direct); }} fontSize={fontSize} />}
-            {embedded && <div data-config-text-inputs className={compact ? "flex max-h-8 shrink-0 flex-wrap gap-1 overflow-y-auto empty:hidden" : "mb-1.5 flex shrink-0 flex-wrap gap-1.5"}>{inputs.flatMap((input) => (input.type === "group" ? input.children : [input]).flatMap((child) => child.type === "text" ? [{ child, sourceId: input.nodeId }] : [])).map(({ child, sourceId }) =>
-                <span key={sourceId + ":" + child.nodeId} title={child.text || child.title} className="inline-flex max-w-full items-center gap-1 rounded-full px-2 py-0.5 text-xs" style={{ background: theme.toolbar.activeBg, color: theme.node.text, fontSize, lineHeight: fontSize ? 1.5 : undefined }}><FileText size={fontSize || 12} /><span className="truncate">{child.title || "文本提示词"}</span>{onDisconnectReference && <button type="button" aria-label={`移除引用 ${child.title || "文本"}`} className="shrink-0 opacity-70 hover:opacity-100" onClick={() => onDisconnectReference(sourceId, nodeId)}><X size={12} /></button>}</span>
-            )}</div>}
-            <div data-config-composer className={embedded ? `relative z-10 overflow-hidden ${expanded ? expandedComposerInputSurface : composerInputSurface} ${compact ? "min-h-[72px] max-h-[120px] shrink-0" : "min-h-0 flex-1"}` : "relative rounded-lg"}>
-                {!value.trim() ? <div className="pointer-events-none absolute left-2.5 top-1.5 z-10 text-xs leading-5" style={{ color: theme.node.placeholder, fontSize, lineHeight: fontSize ? 1.5 : undefined }}>{placeholder || t("canvas.composer.placeholder")}</div> : null}
+            <div data-config-composer className={embedded ? `relative z-10 overflow-hidden ${expanded ? expandedComposerInputSurface : composerInputSurface} ${compact ? "min-h-[160px] max-h-[240px] shrink-0" : "min-h-0 flex-1"}` : "relative rounded-lg"}>
+                {!value.trim() ? <div className="pointer-events-none absolute left-3.5 top-2.5 z-10 text-base leading-[1.65]" style={{ color: theme.node.placeholder, fontSize, lineHeight: fontSize ? 1.65 : undefined }}>{placeholder || (hasUpstreamText ? "已自动采用上游文本作为提示词，可直接点「生成」，也可补充要求或按 @ 引用参考图" : t("canvas.composer.placeholder"))}</div> : null}
                 <div
                     ref={editorRef}
                     role="textbox"
@@ -217,8 +229,8 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
                     aria-multiline="true"
                     contentEditable
                     suppressContentEditableWarning
-                    className={embedded ? `thin-scrollbar relative z-10 w-full overflow-y-auto overflow-x-hidden overscroll-contain whitespace-pre-wrap break-words px-2.5 py-2 outline-none ${expanded ? "h-full min-h-0 text-base leading-7" : compact ? "min-h-[72px] max-h-[118px] text-sm leading-5" : "max-h-[132px] min-h-[76px] text-sm leading-6"}` : "thin-scrollbar min-h-16 max-h-48 w-full overflow-y-auto overscroll-contain whitespace-pre-wrap break-words px-2 py-1.5 text-xs leading-5 outline-none"}
-                    style={{ color: theme.node.text, fontSize, lineHeight: fontSize ? 1.5 : undefined }}
+                    className={embedded ? `thin-scrollbar relative z-10 w-full overflow-y-auto overflow-x-hidden overscroll-contain whitespace-pre-wrap break-words px-3.5 py-2.5 outline-none ${expanded ? "h-full min-h-0 text-lg leading-7" : compact ? "min-h-[160px] max-h-[238px] text-base leading-[1.65]" : "min-h-[160px] max-h-[240px] text-base leading-[1.65]"}` : "thin-scrollbar min-h-36 max-h-60 w-full overflow-y-auto overscroll-contain whitespace-pre-wrap break-words px-3 py-2 text-base leading-[1.65] outline-none"}
+                    style={{ color: theme.node.text, fontSize, lineHeight: fontSize ? 1.65 : undefined }}
                     onInput={() => {
                         if (!composingRef.current) syncFromEditor();
                     }}
@@ -257,7 +269,7 @@ export function CanvasConfigComposer({ nodeId, nodes, value, inputs: sourceInput
                                 setActiveIndex((index) => (index - 1 + candidates.length) % candidates.length);
                                 return;
                             }
-                            if (event.key === "Enter") {
+                            if (event.key === "Enter" || event.key === "Tab") {
                                 event.preventDefault();
                                 insertReference(candidates[Math.min(activeIndex, candidates.length - 1)]);
                                 return;
@@ -306,8 +318,8 @@ function MentionMenu({ anchor, inputs, getResourceLabel, activeIndex, theme, onS
             const editorRect = anchor.getBoundingClientRect(), selection = window.getSelection();
             const caretRect = selection?.rangeCount && anchor.contains(selection.anchorNode) ? selection.getRangeAt(0).getBoundingClientRect() : null;
             const rect = caretRect?.height ? caretRect : editorRect;
-            const height = Math.min(292, window.innerHeight - 16), below = rect.bottom + 6;
-            setPosition({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 288)), top: below + height <= window.innerHeight ? below : Math.max(8, rect.top - height - 6), width: Math.min(280, window.innerWidth - 16), maxHeight: height });
+            const height = Math.min(340, window.innerHeight - 16), below = rect.bottom + 6;
+            setPosition({ left: Math.max(8, Math.min(rect.left, window.innerWidth - 324)), top: below + height <= window.innerHeight ? below : Math.max(8, rect.top - height - 6), width: Math.min(316, window.innerWidth - 16), maxHeight: height });
         };
         measure();
         window.addEventListener("resize", measure);
@@ -327,19 +339,28 @@ function MentionMenu({ anchor, inputs, getResourceLabel, activeIndex, theme, onS
     };
 
     return (
-        createPortal(<div data-config-mention-menu data-canvas-overlay data-canvas-no-zoom data-canvas-shortcuts-ignore className="fixed z-[1300] flex origin-top-left flex-col overflow-hidden rounded-xl border p-1 shadow-2xl bf-spring-pop" style={{ ...position, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text, fontSize: 12, lineHeight: "18px" }} onPointerDown={(event) => { event.stopPropagation(); if (!(event.target instanceof HTMLElement && event.target.closest("[data-mention-scroll]"))) event.preventDefault(); }} onMouseDown={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
-            {onUpload && <button type="button" className="flex w-full shrink-0 items-center gap-2 rounded-lg px-2 py-2 text-left hover:opacity-70" onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); onUpload(); }} onClick={(event) => { if (event.detail === 0) onUpload(); }}><Upload size={14} />上传图片</button>}
-            <div data-mention-scroll role="listbox" aria-label="引用上游内容" className="thin-scrollbar min-h-0 flex-1 overflow-y-auto overscroll-contain" style={{ maxHeight: 204 }}>
+        createPortal(<div data-config-mention-menu data-canvas-overlay data-canvas-no-zoom data-canvas-shortcuts-ignore className="fixed z-[1300] flex origin-top-left flex-col overflow-hidden rounded-xl border p-1.5 shadow-2xl bf-spring-pop" style={{ ...position, background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text, fontSize: 15, lineHeight: "22px" }} onPointerDown={(event) => { event.stopPropagation(); if (!(event.target instanceof HTMLElement && event.target.closest("[data-mention-scroll]"))) event.preventDefault(); }} onMouseDown={(event) => event.stopPropagation()} onKeyDown={(event) => event.stopPropagation()} onWheel={(event) => event.stopPropagation()}>
+            {onUpload && <button type="button" className="flex w-full shrink-0 items-center gap-2 rounded-lg px-2.5 py-2 text-left text-sm font-medium hover:opacity-70" onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); onUpload(); }} onClick={(event) => { if (event.detail === 0) onUpload(); }}><Upload size={15} />上传图片</button>}
+            <CanvasMentionSpringList
+                activeIndex={activeIndex}
+                itemCount={inputs.length}
+                highlightBackground={theme.accent.soft}
+                highlightBorder={theme.node.activeStroke + "40"}
+                maxHeight={240}
+                ariaLabel="引用上游内容"
+            >
             {inputs.map((input, index) => (
                 <button
                     key={input.nodeId}
                     ref={index === activeIndex ? activeItemRef : undefined}
+                    data-mention-option
                     type="button"
                     role="option"
                     aria-selected={index === activeIndex}
-                    className="flex w-full min-w-0 items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs motion-safe:transition-colors motion-safe:duration-100"
-                    style={{ background: index === activeIndex ? theme.toolbar.activeBg : "transparent", color: index === activeIndex ? theme.toolbar.activeText : theme.node.text, fontSize: 12, lineHeight: "18px" }}
-                    onPointerEnter={() => onActiveIndex(index)}
+                    className="flex w-full min-w-0 items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left motion-safe:transition-colors motion-safe:duration-100"
+                    style={{ background: "transparent", color: theme.node.text, fontSize: 15, lineHeight: "20px" }}
+                    onMouseEnter={() => onActiveIndex(index)}
+                    onPointerMove={() => { if (index !== activeIndex) onActiveIndex(index); }}
                     onPointerDown={(event) => {
                         event.preventDefault();
                         event.stopPropagation();
@@ -349,27 +370,27 @@ function MentionMenu({ anchor, inputs, getResourceLabel, activeIndex, theme, onS
                 >
                     <ResourcePreview input={input} />
                     <span className="min-w-0 flex-1 overflow-hidden">
-                        <span className="block truncate font-medium">{getResourceLabel(input)}</span>
-                        <span className="block truncate opacity-65">{input.type === "group" ? i18n.t("canvas.node.nodeCount", { count: input.children.length }) : input.text || input.title}</span>
+                        <span className="block truncate text-[15px] font-semibold leading-[1.35]">{getResourceLabel(input)}</span>
+                        <span className="block truncate text-[13px] leading-[1.35] opacity-65">{input.type === "group" ? i18n.t("canvas.node.nodeCount", { count: input.children.length }) : input.text || input.title}</span>
                     </span>
-                    <span className="shrink-0 rounded px-1 text-[10px]" style={{ color: theme.node.muted, background: theme.glass.inset }}>{mentionKinds[input.type]}</span>
+                    <span className="shrink-0 rounded px-1.5 py-0.5 text-[11px]" style={{ color: theme.node.muted, background: theme.glass.inset }}>{mentionKinds[input.type]}</span>
                 </button>
             ))}
-            {!inputs.length && <p className="px-2 py-4 text-center opacity-60">没有匹配的上游内容</p>}
-            </div>
-            {onOpenPicker && <div className="mt-1 flex shrink-0 border-t pt-1" style={{ borderColor: theme.toolbar.border }}>{[{ tab: "history" as const, label: "生成历史", Icon: History }, { tab: "gallery" as const, label: "图片库", Icon: Images }].map(({ tab, label, Icon }) => <button key={tab} type="button" className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg py-2 hover:opacity-70" onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); onOpenPicker(tab); }} onClick={(event) => { if (event.detail === 0) onOpenPicker(tab); }}><Icon size={14} />{label}</button>)}</div>}
+            {!inputs.length && <p className="px-2 py-4 text-center text-sm opacity-60">没有匹配的上游内容</p>}
+            </CanvasMentionSpringList>
+            {onOpenPicker && <div className="mt-1 flex shrink-0 border-t pt-1" style={{ borderColor: theme.toolbar.border }}>{[{ tab: "history" as const, label: "生成历史", Icon: History }, { tab: "gallery" as const, label: "图片库", Icon: Images }].map(({ tab, label, Icon }) => <button key={tab} type="button" className="flex min-w-0 flex-1 items-center justify-center gap-2 rounded-lg py-2 text-sm font-medium hover:opacity-70" onPointerDown={(event) => { event.preventDefault(); event.stopPropagation(); onOpenPicker(tab); }} onClick={(event) => { if (event.detail === 0) onOpenPicker(tab); }}><Icon size={15} />{label}</button>)}</div>}
         </div>, document.body)
     );
 }
 
 function ResourcePreview({ input }: { input: NodeGenerationInput }) {
-    if (input.type === "group") return <span className="grid size-7 shrink-0 place-items-center"><Group className="size-4" /></span>;
-    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-7 shrink-0 rounded-md object-cover" />;
-    if (input.type === "video" && input.video) return <video src={input.video.url} className="size-7 shrink-0 rounded-md bg-black object-cover" muted preload="metadata" />;
+    if (input.type === "group") return <span className="grid size-9 shrink-0 place-items-center"><Group className="size-5" /></span>;
+    if (input.type === "image" && input.image) return <img src={input.image.dataUrl} alt="" className="size-9 shrink-0 rounded-md object-cover" />;
+    if (input.type === "video" && input.video) return <video src={input.video.url} className="size-9 shrink-0 rounded-md bg-black object-cover" muted preload="metadata" />;
     const Icon = input.type === "audio" ? Music2 : input.type === "video" ? Video : input.type === "image" ? ImageIcon : FileText;
     return (
-        <span className="grid size-7 shrink-0 place-items-center rounded-md">
-            <Icon className="size-4" />
+        <span className="grid size-9 shrink-0 place-items-center rounded-md">
+            <Icon className="size-5" />
         </span>
     );
 }
@@ -386,16 +407,16 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
     wrapper.contentEditable = "false";
     wrapper.dataset.referenceNodeId = input.nodeId;
     if (input.type === "image" && input.image) {
-        wrapper.className = "mx-0.5 inline-flex h-[1.25em] items-center gap-1 whitespace-nowrap rounded px-1 align-middle leading-none";
-        Object.assign(wrapper.style, { background: theme.glass.inset, color: theme.node.text }, fontSize ? { fontSize: `${fontSize}px` } : {});
+        wrapper.className = "mx-0.5 inline-flex h-[1.42em] items-center gap-1.5 whitespace-nowrap rounded-md border px-2 align-middle leading-none";
+        Object.assign(wrapper.style, { background: theme.accent.soft, borderColor: `${theme.node.activeStroke}55`, color: theme.node.text }, fontSize ? { fontSize: `${fontSize}px` } : {});
         wrapper.title = input.title;
         const image = document.createElement("img");
         image.src = input.image.dataUrl;
         image.alt = input.title;
         image.draggable = false;
-        image.className = "size-[1em] shrink-0 rounded-[2px] object-cover";
+        image.className = "size-[1.05em] shrink-0 rounded-[3px] object-cover";
         const label = document.createElement("span");
-        label.className = "leading-none";
+        label.className = "font-medium leading-none";
         label.textContent = truncateChipTitle(input.title || "图片", 5);
         wrapper.appendChild(image);
         wrapper.appendChild(label);
@@ -405,11 +426,11 @@ function createReferenceChip(input: NodeGenerationInput, inputs: NodeGenerationI
             onImagePreview(input.image?.dataUrl || "");
         });
     } else {
-        wrapper.className = "mx-0.5 inline-flex h-[1.25em] max-w-40 items-center justify-center overflow-hidden rounded border px-1 leading-none align-middle";
-        Object.assign(wrapper.style, chipStyle(theme), fontSize ? { fontSize: `${fontSize}px` } : {});
+        wrapper.className = "mx-0.5 inline-flex h-[1.42em] max-w-48 items-center justify-center overflow-hidden rounded-md border px-2 leading-none align-middle";
+        Object.assign(wrapper.style, { background: theme.accent.soft, borderColor: `${theme.node.activeStroke}55`, color: theme.node.text }, fontSize ? { fontSize: `${fontSize}px` } : {});
         wrapper.title = input.type === "group" ? input.title : input.text || input.title;
         const text = document.createElement("span");
-        text.className = "block truncate leading-none";
+        text.className = "block truncate font-medium leading-none";
         const rawTitle = input.type === "text" ? input.title || input.text || "文本" : input.title;
         text.textContent = truncateChipTitle(rawTitle, 5);
         wrapper.appendChild(text);

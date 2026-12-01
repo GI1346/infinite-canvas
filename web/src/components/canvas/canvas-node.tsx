@@ -20,6 +20,7 @@ import { previewUrlFor, recoverImageUrl, subscribeImagePreviews } from "@/servic
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { CANVAS_NODE_FONT_SIZE } from "@/constant/canvas";
 import { consumeNodeCreated, emitNodeBurst } from "@/lib/canvas/canvas-node-creation";
+import { isNodeDustReassembling, subscribeReassemblingNode } from "@/lib/canvas/canvas-node-dust";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { decodeChannelModel, modelOptionName, useConfigStore } from "@/stores/use-config-store";
@@ -150,6 +151,10 @@ export const CanvasNode = React.memo(function CanvasNode({
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const [hovered, setHovered] = useState(false);
+    const isDustReassembling = useSyncExternalStore(
+        subscribeReassemblingNode,
+        () => isNodeDustReassembling(data.id),
+    );
     // 只有本次新建的节点会拿到一次彩点扩散，打开已有画布不重放。
     // 只有本次新建的节点会触发一次整屏点阵特效：把自身屏幕中心点广播给画布层。
     const [bursting, setBursting] = useState(() => consumeNodeCreated(data.id));
@@ -199,7 +204,7 @@ export const CanvasNode = React.memo(function CanvasNode({
             const activeModel = meta.model || globalVideoModel || "";
             const decoded = decodeChannelModel(activeModel);
             const channel = decoded ? configChannels.find((item) => item.id === decoded.channelId) : undefined;
-            const rawModelName = modelOptionName(activeModel);
+            const rawModelName = activeModel.startsWith("web:") ? activeModel : modelOptionName(activeModel);
             const stops = videoResolutionStopsForModel(rawModelName, channel?.apiFormat);
             const durationRange = videoDurationRangeForModel(rawModelName, channel?.apiFormat);
             const resolution = clampVideoResolutionToStops(meta.vquality, stops);
@@ -416,6 +421,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 // 对它们加 transition 会在缩放画布时与视口位移不同步，导致节点乱跳。
                 transition: "box-shadow 200ms ease",
                 contain: "layout style",
+                ...(isDustReassembling ? { opacity: 0, pointerEvents: "none" } : undefined),
             }}
             onMouseEnter={() => {
                 setHovered(true);
