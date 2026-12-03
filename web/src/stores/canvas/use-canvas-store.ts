@@ -1,3 +1,4 @@
+import { restoreGenerationVersion } from "@/lib/canvas/canvas-generation-history";
 import { generationTaskKey, useGenerationRunnerStore, type RunningGenerationTask } from "./use-generation-runner-store";
 import { create } from "zustand";
 import { persist, type PersistStorage, type StorageValue } from "zustand/middleware";
@@ -216,11 +217,11 @@ export function stopCanvasImageTask(task: RunningGenerationTask, reason = "å·²å
         const replacement = useGenerationRunnerStore.getState().tasks[key];
         if (replacement) return {};
         const ids = new Set([current.nodeId, current.targetNodeId]);
-        return { nodes: project.nodes.map((node) => ids.has(node.id) && node.metadata?.status === "loading" ? {
+        return { nodes: project.nodes.map((node) => ids.has(node.id) && node.metadata?.status === "loading" ? restoreGenerationVersion({
             ...node, metadata: {
                 ...node.metadata, status: "idle", generationStartedAt: undefined, generationStage: undefined, errorDetails: undefined,
                 images: node.metadata.images?.map((image) => image.status === "loading" ? { ...image, status: "error", generationStage: undefined, errorDetails: reason } : image),
             },
-        } : node) };
+        }) : node) };
     });
 }

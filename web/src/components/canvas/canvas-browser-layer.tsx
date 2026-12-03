@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import {
     ArrowLeft,
@@ -46,6 +46,12 @@ import {
 const MIN_WIDTH = 640;
 const MIN_HEIGHT = 440;
 
+const DEFAULT_VERTICAL_GAP = 52;
+
+function defaultWidthForViewport(vw: number) {
+    return Math.round(Math.max(MIN_WIDTH, Math.min(vw - 96, vw * 0.8)));
+}
+
 function hasCoveringOverlayOnPage(): boolean {
     if (typeof document === "undefined") return false;
     const modalWraps = document.querySelectorAll<HTMLElement>(
@@ -81,6 +87,7 @@ export function CanvasBrowserLayer() {
     const browserOpen = useWebChannelStore((state) => state.browserOpen);
     const browserMaximized = useWebChannelStore((state) => state.browserMaximized);
     const browserBounds = useWebChannelStore((state) => state.browserBounds);
+    const browserBoundsCustomized = useWebChannelStore((state) => state.browserBoundsCustomized);
     const tabs = useWebChannelStore((state) => state.tabs);
     const activeTabId = useWebChannelStore((state) => state.activeTabId);
     const sites = useWebChannelStore((state) => state.sites);
@@ -110,6 +117,13 @@ export function CanvasBrowserLayer() {
     const [bmUrl, setBmUrl] = useState("");
     const [probingSite, setProbingSite] = useState(false);
     const [occludedByModal, setOccludedByModal] = useState(false);
+    const [viewportSize, setViewportSize] = useState(() => ({
+        width: typeof window !== "undefined" ? window.innerWidth : 1280,
+        height: typeof window !== "undefined" ? window.innerHeight : 800,
+    }));
+    // Reuse the saved width; manual height and position only apply until the next default layout.
+    const [hasManualBounds, setHasManualBounds] = useState(false);
+    const backdropDownRef = useRef(false);
     const dragRef = useRef<{
         mode: "move" | "resize";
         startX: number;
@@ -143,13 +157,14 @@ export function CanvasBrowserLayer() {
             if ((event.type === "loaded" || event.type === "navigated") && event.snapshot?.siteId) {
                 const siteId = event.snapshot.siteId as WebSiteId;
                 const tabId = event.tabId;
+                const profileKey = event.snapshot.profileKey;
                 const existingTimer = probeTimers.get(tabId);
                 if (existingTimer) window.clearTimeout(existingTimer);
                 probeTimers.set(
                     tabId,
                     window.setTimeout(() => {
                         probeTimers.delete(tabId);
-                        void probeSiteLogin(siteId, tabId);
+                        void probeSiteLogin(siteId, tabId, profileKey);
                     }, 900),
                 );
             }
@@ -162,7 +177,7 @@ export function CanvasBrowserLayer() {
 
     // Open a specific fixed AI site tab.
     const openSiteInTab = useCallback(
-        async (siteId: WebSiteId) => {
+        async (siteId: WebSiteId, profileKey?: string) => {
             const siteMeta = getWebSiteMeta(siteId);
             if (!desktopAvailable) {
                 message.warning("内置保活浏览器仅在 BlinkFlow 桌面端（Electron）可用");
@@ -170,7 +185,7 @@ export function CanvasBrowserLayer() {
                 return;
             }
             try {
-                const { tabId } = await ensureSiteTab(siteId, { activate: true });
+                const { tabId } = await ensureSiteTab(siteId, { activate: true, profileKey });
                 setActiveTabId(tabId);
             } catch (error) {
                 message.error(error instanceof Error ? error.message : "打开网页标签失败");
@@ -220,9 +235,9 @@ export function CanvasBrowserLayer() {
 
     useEffect(() => {
         if (!pendingSiteOpen) return;
-        const { siteId, nonce } = pendingSiteOpen;
+        const { siteId, profileKey, nonce } = pendingSiteOpen;
         clearPendingSiteOpen(nonce);
-        void openSiteInTab(siteId);
+        void openSiteInTab(siteId, profileKey);
     }, [pendingSiteOpen, clearPendingSiteOpen, openSiteInTab]);
 
     useEffect(() => {
@@ -280,21 +295,32 @@ export function CanvasBrowserLayer() {
         });
     }, [activeTab, activeTabId, browserOpen, desktopAvailable, occludedByModal]);
 
-    useEffect(() => {
+    useLayoutEffect(() => {
+        if (!browserOpen || browserMaximized) setHasManualBounds(false);
+    }, [browserOpen, browserMaximized]);
+
+    useLayoutEffect(() => {
+        if (!browserOpen) return;
+        const onResize = () => {
+            const { innerWidth: width, innerHeight: height } = window;
+            setViewportSize((size) => size.width === width && size.height === height ? size : { width, height });
+            setHasManualBounds(false);
+        };
+        onResize();
+        window.addEventListener("resize", onResize);
+        return () => window.removeEventListener("resize", onResize);
+    }, [browserOpen]);
+
+    useLayoutEffect(() => {
         syncNativeLayout();
-    }, [syncNativeLayout, browserBounds, browserMaximized]);
+    }, [syncNativeLayout, browserBounds, browserBoundsCustomized, browserMaximized, hasManualBounds, viewportSize]);
 
     useEffect(() => {
-        if (!browserOpen || !desktopAvailable) return;
         const el = viewportRef.current;
-        if (!el) return;
-        const ro = new ResizeObserver(() => syncNativeLayout());
+        if (!browserOpen || !desktopAvailable || !el) return;
+        const ro = new ResizeObserver(syncNativeLayout);
         ro.observe(el);
-        window.addEventListener("resize", syncNativeLayout);
-        return () => {
-            ro.disconnect();
-            window.removeEventListener("resize", syncNativeLayout);
-        };
+        return () => ro.disconnect();
     }, [browserOpen, desktopAvailable, syncNativeLayout]);
 
     // Window drag / resize pointer handlers.
@@ -304,6 +330,7 @@ export function CanvasBrowserLayer() {
             if (!drag) return;
             const dx = event.clientX - drag.startX;
             const dy = event.clientY - drag.startY;
+            setHasManualBounds(true);
             const vw = window.innerWidth;
             const vh = window.innerHeight;
             if (drag.mode === "move") {
@@ -348,14 +375,14 @@ export function CanvasBrowserLayer() {
         if (!activeTab?.siteId) return;
         setProbingSite(true);
         try {
-            const res = await probeSiteLogin(activeTab.siteId, activeTab.tabId);
+            const res = await probeSiteLogin(activeTab.siteId, activeTab.tabId, activeTab.profileKey);
             const siteName = getWebSiteMeta(activeTab.siteId)?.name || activeTab.siteId;
             if (res.status === "logged-in") {
                 message.success(`${siteName} 已登录，可在画布节点模型选择器中直接调用`);
             } else if (res.status === "needs-verify") {
                 message.warning(res.detail || `${siteName} 需要先在页面完成安全验证`);
             } else {
-                message.info(`${siteName} 尚未检测到登录态，请先在页面中登录账号`);
+                message.info((activeTab.siteId === "deepseek" && res.detail) || `${siteName} 尚未检测到登录态，请先在页面中登录账号`);
             }
         } finally {
             setProbingSite(false);
@@ -374,12 +401,13 @@ export function CanvasBrowserLayer() {
 
     if (!browserOpen) return null;
 
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1280;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 800;
-    const clampedWidth = Math.min(browserBounds.width, Math.max(MIN_WIDTH, vw - 32));
-    const clampedHeight = Math.min(browserBounds.height, Math.max(MIN_HEIGHT, vh - 84));
-    const clampedLeft = Math.max(16, Math.min(browserBounds.x, Math.max(16, vw - clampedWidth - 16)));
-    const clampedTop = Math.max(60, Math.min(browserBounds.y, Math.max(60, vh - clampedHeight - 16)));
+    const vw = viewportSize.width;
+    const vh = viewportSize.height;
+    const width = browserBoundsCustomized ? browserBounds.width : defaultWidthForViewport(vw);
+    const clampedWidth = Math.min(width, Math.max(MIN_WIDTH, vw - 32));
+    const clampedHeight = hasManualBounds ? Math.min(browserBounds.height, Math.max(MIN_HEIGHT, vh - 84)) : Math.max(0, vh - 2 * DEFAULT_VERTICAL_GAP);
+    const clampedLeft = hasManualBounds ? Math.max(16, Math.min(browserBounds.x, Math.max(16, vw - clampedWidth - 16))) : (vw - clampedWidth) / 2;
+    const clampedTop = hasManualBounds ? Math.max(DEFAULT_VERTICAL_GAP, Math.min(browserBounds.y, vh - clampedHeight - 16)) : DEFAULT_VERTICAL_GAP;
 
     const frameStyle: React.CSSProperties = browserMaximized
         ? { left: 16, top: 64, right: 16, bottom: 16 }
@@ -392,27 +420,51 @@ export function CanvasBrowserLayer() {
 
     const zoomPercent = Math.round((activeTab?.zoomFactor || 1) * 100);
     const activeSiteMeta = activeTab?.siteId ? getWebSiteMeta(activeTab.siteId) : undefined;
-    const activeSiteAcc = activeTab?.siteId ? getActiveAccount(sites[activeTab.siteId]) : undefined;
+    const activeSiteAcc = activeTab?.siteId ? sites[activeTab.siteId]?.accounts.find((acc) => acc.profileKey === activeTab.profileKey) : undefined;
     const activeEngineMeta = SEARCH_ENGINES.find((e) => e.id === searchEngine) || SEARCH_ENGINES[0];
 
     return createPortal(
         <div
             data-canvas-browser-layer
+            data-canvas-browser-backdrop
             data-canvas-overlay
             data-canvas-no-zoom
             data-canvas-shortcuts-ignore
-            className="fixed z-[85] flex flex-col overflow-hidden rounded-2xl border shadow-2xl"
+            className="fixed inset-0 z-[85]"
             style={{
-                ...frameStyle,
-                ...canvasGlass(theme),
-                background: dark ? "#14161a" : "#f8fafc",
-                borderColor: theme.node.stroke,
-                color: theme.node.text,
+                background: dark ? "rgba(7, 10, 14, 0.42)" : "rgba(241, 245, 249, 0.36)",
+                backdropFilter: "blur(10px) saturate(125%)",
+                WebkitBackdropFilter: "blur(10px) saturate(125%)",
             }}
-            onPointerDown={(event) => event.stopPropagation()}
+            onPointerDown={(event) => {
+                event.stopPropagation();
+                backdropDownRef.current = event.target === event.currentTarget && !dragRef.current;
+            }}
             onMouseDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
+            onClick={(event) => {
+                event.stopPropagation();
+                const startedOnBackdrop = backdropDownRef.current;
+                backdropDownRef.current = false;
+                if (startedOnBackdrop && event.target === event.currentTarget && !dragRef.current) {
+                    closeBrowser();
+                }
+            }}
         >
+            <div
+                className="fixed flex flex-col overflow-hidden rounded-2xl border shadow-2xl"
+                style={{
+                    ...frameStyle,
+                    ...canvasGlass(theme),
+                    background: dark ? "#14161a" : "#f8fafc",
+                    borderColor: theme.node.stroke,
+                    color: theme.node.text,
+                }}
+                onPointerDown={(event) => event.stopPropagation()}
+                onMouseDown={(event) => event.stopPropagation()}
+                onClick={(event) => event.stopPropagation()}
+                onWheel={(event) => event.stopPropagation()}
+            >
             {/* Tab Bar (Draggable) */}
             <div
                 className="flex h-10 shrink-0 select-none items-center gap-1 border-b px-2"
@@ -457,7 +509,7 @@ export function CanvasBrowserLayer() {
                 <div className="thin-scrollbar flex min-w-0 flex-1 items-center gap-1 overflow-x-auto">
                     {tabs.map((tab) => {
                         const site = tab.siteId ? getWebSiteMeta(tab.siteId) : undefined;
-                        const acc = tab.siteId ? getActiveAccount(sites[tab.siteId]) : undefined;
+                        const acc = tab.siteId ? sites[tab.siteId]?.accounts.find((account) => account.profileKey === tab.profileKey) : undefined;
                         const isActive = tab.tabId === activeTabId;
                         return (
                             <div
@@ -696,7 +748,7 @@ export function CanvasBrowserLayer() {
             </div>
 
             {/* Browser Content Viewport */}
-            <div ref={viewportRef} className="relative min-h-0 flex-1 overflow-auto">
+            <div ref={viewportRef} data-canvas-browser-viewport className="relative min-h-0 flex-1 overflow-auto">
                 {activeTabId === BROWSER_START_TAB_ID || !activeTab ? (
                     <div className="mx-auto max-w-4xl space-y-6 px-7 py-7">
                         {!desktopAvailable && (
@@ -971,6 +1023,7 @@ export function CanvasBrowserLayer() {
                     }}
                 />
             )}
+            </div>
         </div>,
         document.body,
     );

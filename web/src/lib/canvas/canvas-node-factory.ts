@@ -62,7 +62,9 @@ export function buildImageGenerationMetadata(type: CanvasImageGenerationType, co
         size: config.size,
         quality: config.quality,
         imageResolution: config.imageResolution,
+        ...(config.imageAspectRatio ? { imageAspectRatio: config.imageAspectRatio } : {}),
         ...(config.background ? { background: config.background } : {}),
+        ...(config.forceNewWebSession ? { forceNewWebSession: true } : {}),
         count,
         references: references.map(referenceUrl).filter((url): url is string => Boolean(url)),
     };

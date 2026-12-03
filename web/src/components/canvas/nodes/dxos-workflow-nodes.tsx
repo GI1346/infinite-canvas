@@ -9,6 +9,12 @@ import { hydrateTableInputImages } from "@/lib/canvas/canvas-generation-helpers"
 import { nanoid } from "nanoid";
 import type { CanvasNodeContext, CanvasNodeDefinition } from "@/types/canvas-plugin";
 
+import { AspectRatioPicker } from "@/components/canvas/canvas-aspect-ratio-picker";
+import {
+    buildQualityGridItems,
+    buildScaleGridItems,
+} from "@/components/canvas/canvas-option-grid-picker";
+import { CanvasUnifiedParamsPopover, UnifiedSegmentedRow } from "@/components/canvas/canvas-unified-params-popover";
 import { stopWorkflowControlDrag } from "@/components/canvas/workflow-node-interactions";
 import { TABLE_TYPE, CONCURRENT_TYPE, channelsFor, channelItems, inputTextAt, emptyTable, readTable, tableRowCount, tableInputColumn, generationRows, selectedGenerationRows, deleteTableRow, cellImageItems, type DxCellImages, type DxCellImageItem, type DxTable, type DxInputItem } from "@/lib/canvas/dxos-table";
 import { computeMediaSize, inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
@@ -16,6 +22,15 @@ import { workflowDisplayMetadata } from "@/lib/canvas/workflow-display-size";
 import { formatCompactGenerationStageLabel } from "@/lib/generation-timer";
 import { ModelPicker } from "@/components/model-picker";
 import { resolveModelForCapability, useEffectiveConfig } from "@/stores/use-config-store";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import {
+    WebChannelChatControls,
+    WebChannelUnifiedImageControls,
+    WebChannelUnifiedVideoControls,
+    buildWebImageMetadataPatch,
+    buildWebVideoMetadataPatch,
+    defaultWebNodeMetadataPatch,
+} from "@/components/canvas/web-channel-param-controls";
 import { generationTaskKey, useGenerationRunnerStore } from "@/stores/canvas/use-generation-runner-store";
 import { ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews, uploadImage, resolveImageUrl } from "@/services/image-storage";
 
@@ -317,8 +332,21 @@ function ConcurrentContent({ ctx }: { ctx: CanvasNodeContext }) {
             {(() => {
                 const mode = meta.generationMode === "text" || meta.generationMode === "video" ? meta.generationMode : "image";
                 const models = ctx.ai.listModels(mode);
-                const activeRatio = meta.imageAspectRatio || inferMediaRatio(size);
-                const activeScale = meta.imageResolution || inferMediaScale(size);
+                const resolvedModel = resolveModelForCapability(config, meta.model || model, mode);
+                const webMeta = getWebModelMeta(resolvedModel);
+                const activeRatio = meta.imageAspectRatio || (size !== "2048x2048" ? inferMediaRatio(size) : "auto");
+                const activeScale = meta.imageResolution || (size !== "2048x2048" ? inferMediaScale(size) : "auto");
+                const handleModelChange = (nextModel: string) => {
+                    if (!nextModel) {
+                        ctx.updateMetadata({ model: undefined, quality: imageQualityForModel(resolveModelForCapability(config, undefined, mode), quality) });
+                        return;
+                    }
+                    if (isWebChannelModel(nextModel)) {
+                        ctx.updateMetadata({ ...defaultWebNodeMetadataPatch(nextModel), quality: undefined });
+                        return;
+                    }
+                    ctx.updateMetadata({ model: nextModel, quality: imageQualityForModel(resolveModelForCapability(config, nextModel, mode), quality) });
+                };
                 return <>
                     <div className="relative">
                         <ModelPicker
@@ -332,40 +360,118 @@ function ConcurrentContent({ ctx }: { ctx: CanvasNodeContext }) {
                             disabled={running}
                             ariaLabel="选择并发生成模型"
                             placeholder="使用画布默认模型"
-                            onChange={(nextModel) => ctx.updateMetadata({ model: nextModel || undefined, quality: imageQualityForModel(resolveModelForCapability(config, nextModel, mode), quality) })}
+                            onChange={handleModelChange}
                         />
-                        <select aria-label="模型与中转站" tabIndex={-1} disabled={running} className="sr-only" value={meta.model || ""} onChange={(e) => ctx.updateMetadata({ model: e.target.value || undefined, quality: imageQualityForModel(resolveModelForCapability(config, e.target.value, mode), quality) })}>
+                        <select aria-label="模型与中转站" tabIndex={-1} disabled={running} className="sr-only" value={meta.model || ""} onChange={(e) => handleModelChange(e.target.value)}>
                             <option style={optionStyle} value="">使用画布默认模型</option>
                             {meta.model && !models.some((m) => m.value === meta.model) && <option style={optionStyle} value={meta.model}>缺失模型：{meta.model}</option>}
                             {models.map((m) => <option style={optionStyle} key={m.value} value={m.value}>{m.label}</option>)}
                         </select>
                     </div>
-                    <div className="grid grid-cols-3 gap-1 rounded-xl p-1 text-[11px]" style={{ background: theme.glass.inset }}>
-                        <div className="relative flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 leading-none transition hover:brightness-110" style={{ background: theme.node.panel, opacity: running ? 0.5 : 1 }}>
-                            <span className="shrink-0 text-[10px]" style={{ color: theme.node.muted }}>比例</span>
-                            <span className="truncate font-mono font-semibold" style={{ color: theme.node.text }}>{activeRatio === "auto" ? "自动" : activeRatio}</span>
-                            <ChevronDown className="size-3 shrink-0 opacity-50" style={{ color: theme.node.muted }} />
-                            <select aria-label="生成比例" disabled={running} className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0 disabled:cursor-not-allowed" value={activeRatio} onChange={(e) => ctx.updateMetadata({ imageAspectRatio: e.target.value, imageResolution: activeScale, size: computeMediaSize(activeScale, e.target.value) })}>
-                                {mediaRatioOptions.map((r) => <option style={optionStyle} key={r.value} value={r.value}>{r.value === "auto" ? "自动" : r.value}</option>)}
-                            </select>
+                    {mode === "text" ? (
+                        webMeta?.capability === "text" ? (
+                            <WebChannelChatControls
+                                meta={webMeta}
+                                deepThinking={meta.deepThinking}
+                                smartSearch={meta.smartSearch}
+                                answerMode={meta.answerMode}
+                                thinkingLevel={meta.reasoningEffort}
+                                forceNewWebSession={meta.forceNewWebSession}
+                                disabled={running}
+                                fixedZoom={1}
+                                onChange={(patch) => ctx.updateMetadata(patch)}
+                            />
+                        ) : null
+                    ) : mode === "video" && webMeta?.capability === "video" ? (
+                        <WebChannelUnifiedVideoControls
+                            meta={webMeta}
+                            ratio={meta.imageAspectRatio}
+                            vquality={meta.vquality}
+                            seconds={meta.seconds}
+                            background={meta.background}
+                            count={meta.count}
+                            forceNewWebSession={meta.forceNewWebSession}
+                            disabled={running}
+                            fixedZoom={1}
+                            onChange={(next) => ctx.updateMetadata(buildWebVideoMetadataPatch(next, meta.imageAspectRatio ?? "16:9", meta.vquality ?? "720p"))}
+                        />
+                    ) : (
+                        <div className="relative">
+                            {webMeta?.capability === "image" ? (
+                                <WebChannelUnifiedImageControls
+                                    meta={{ ...webMeta, counts: undefined }}
+                                    ratio={meta.imageAspectRatio || (size && size !== "2048x2048" ? inferMediaRatio(size) : undefined)}
+                                    resolution={meta.imageResolution}
+                                    imageFormat={meta.imageFormat}
+                                    quality={meta.quality}
+                                    background={meta.background}
+                                    count={webMeta.siteId === "yuanbao" ? 4 : 1}
+                                    forceNewWebSession={meta.forceNewWebSession}
+                                    disabled={running}
+                                    fixedZoom={1}
+                                    onChange={(next) => ctx.updateMetadata(buildWebImageMetadataPatch(next, meta.imageAspectRatio ?? "auto", meta.imageResolution ?? "1k"))}
+                                />
+                            ) : (
+                                <CanvasUnifiedParamsPopover
+                                    ariaLabel="并发生成参数"
+                                    summary={[
+                                        activeRatio === "auto" ? "自动" : activeRatio,
+                                        activeScale === "auto" ? "自动" : activeScale.toUpperCase(),
+                                        qualityOptions.length ? (quality === "auto" ? "自动" : quality) : null,
+                                    ]
+                                        .filter(Boolean)
+                                        .join(" · ")}
+                                    disabled={running}
+                                    fixedZoom={1}
+                                    fillTrigger
+                                    menuWidth={356}
+                                >
+                                    {() => (
+                                        <>
+                                            <AspectRatioPicker
+                                                theme={theme}
+                                                options={mediaRatioOptions}
+                                                value={activeRatio}
+                                                onChange={(nextRatio) => ctx.updateMetadata({ imageAspectRatio: nextRatio, imageResolution: activeScale, size: computeMediaSize(activeScale, nextRatio) })}
+                                                title="画幅比例"
+                                            />
+                                            <UnifiedSegmentedRow
+                                                theme={theme}
+                                                title="清晰度"
+                                                options={buildScaleGridItems(mediaScaleOptions)}
+                                                value={activeScale}
+                                                disabled={running}
+                                                onChange={(nextScale) => ctx.updateMetadata({ imageResolution: nextScale, size: computeMediaSize(nextScale, activeRatio) })}
+                                            />
+                                            {qualityOptions.length > 0 && (
+                                                <UnifiedSegmentedRow
+                                                    theme={theme}
+                                                    title="生成质量"
+                                                    options={buildQualityGridItems(qualityOptions)}
+                                                    value={quality}
+                                                    disabled={running}
+                                                    onChange={(nextQuality) => ctx.updateMetadata({ quality: nextQuality })}
+                                                />
+                                            )}
+                                        </>
+                                    )}
+                                </CanvasUnifiedParamsPopover>
+                            )}
+                            {mode === "image" && (
+                                <>
+                                    <select aria-label="生成比例" tabIndex={-1} disabled={running} className="sr-only" value={activeRatio} onChange={(e) => ctx.updateMetadata({ imageAspectRatio: e.target.value, imageResolution: activeScale, size: computeMediaSize(activeScale, e.target.value) })}>
+                                        {mediaRatioOptions.map((r) => <option style={optionStyle} key={r.value} value={r.value}>{r.value === "auto" ? "自动" : r.value}</option>)}
+                                    </select>
+                                    <select aria-label="生成分辨率" tabIndex={-1} disabled={running} className="sr-only" value={activeScale} onChange={(e) => ctx.updateMetadata({ imageResolution: e.target.value, size: computeMediaSize(e.target.value, activeRatio) })}>
+                                        {mediaScaleOptions.map((r) => <option style={optionStyle} key={r} value={r}>{r === "auto" ? "自动" : r.toUpperCase()}</option>)}
+                                    </select>
+                                    <select aria-label="生成质量" tabIndex={-1} disabled={running || !qualityOptions.length} className="sr-only" value={quality} onChange={(e) => ctx.updateMetadata({ quality: e.target.value })}>
+                                        {(qualityOptions.length ? qualityOptions : ["auto"]).map((q) => <option style={optionStyle} key={q} value={q}>{q === "auto" ? "自动" : q}</option>)}
+                                    </select>
+                                </>
+                            )}
                         </div>
-                        <div className="relative flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 leading-none transition hover:brightness-110" style={{ background: theme.node.panel, opacity: running ? 0.5 : 1 }}>
-                            <span className="shrink-0 text-[10px]" style={{ color: theme.node.muted }}>清晰</span>
-                            <span className="truncate font-mono font-semibold" style={{ color: theme.node.text }}>{activeScale === "auto" ? "自动" : activeScale.toUpperCase()}</span>
-                            <ChevronDown className="size-3 shrink-0 opacity-50" style={{ color: theme.node.muted }} />
-                            <select aria-label="生成分辨率" disabled={running} className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0 disabled:cursor-not-allowed" value={activeScale} onChange={(e) => ctx.updateMetadata({ imageResolution: e.target.value, size: computeMediaSize(e.target.value, activeRatio) })}>
-                                {mediaScaleOptions.map((r) => <option style={optionStyle} key={r} value={r}>{r === "auto" ? "自动" : r.toUpperCase()}</option>)}
-                            </select>
-                        </div>
-                        <div className="relative flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-1.5 leading-none transition hover:brightness-110" style={{ background: theme.node.panel, opacity: running || !qualityOptions.length ? 0.45 : 1 }}>
-                            <span className="shrink-0 text-[10px]" style={{ color: theme.node.muted }}>质量</span>
-                            <span className="truncate font-mono font-semibold" style={{ color: theme.node.text }}>{quality === "auto" ? "自动" : quality}</span>
-                            <ChevronDown className="size-3 shrink-0 opacity-50" style={{ color: theme.node.muted }} />
-                            <select aria-label="生成质量" disabled={running || !qualityOptions.length} className="absolute inset-0 h-full w-full cursor-pointer appearance-none opacity-0 disabled:cursor-not-allowed" value={quality} onChange={(e) => ctx.updateMetadata({ quality: e.target.value })}>
-                                {(qualityOptions.length ? qualityOptions : ["auto"]).map((q) => <option style={optionStyle} key={q} value={q}>{q === "auto" ? "自动" : q}</option>)}
-                            </select>
-                        </div>
-                    </div>
+                    )}
                 </>;
             })()}
         </div>

@@ -827,8 +827,10 @@ export async function requestEdit(config: AiConfig, prompt: string, references: 
         references = await compressReferenceImages(references, options.imageCompression, options.signal);
     }
     const selectedModel = config.model || config.imageModel;
-    const requestPrompt = buildImageReferencePromptText(prompt, references);
-    if (isWebChannelModel(selectedModel)) {
+    const isWebModel = isWebChannelModel(selectedModel);
+    const shouldAddRefPrefix = !isWebModel || (references.length > 1 && !/图\s*\d|图片\s*\d/.test(prompt));
+    const requestPrompt = shouldAddRefPrefix ? buildImageReferencePromptText(prompt, references) : prompt;
+    if (isWebModel) {
         return await runWebChannelImage(config, selectedModel, requestPrompt, references, options);
     }
     const requestConfig = resolveModelRequestConfig(config, selectedModel);

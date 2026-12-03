@@ -1,564 +1,573 @@
-import { nanoid } from "nanoid";
+import type { WebSiteScriptDriver } from "./chatgpt";
+import { FLOW_REFERENCE_INPUTS, FLOW_VERIFY_CONFIG } from "./flow-refs";
 
-import { getWebSiteMeta } from "../catalog";
-import {
-    WebChannelError,
-    type WebDriverTaskEnv,
-    type WebImageTaskParams,
-    type WebLoginProbeResult,
-    type WebSiteDriver,
-    type WebVideoTaskParams,
-} from "../types";
-import { probeGenericSiteLogin } from "./chat-common";
-import {
-    assertNotAborted,
-    base64ToBlob,
-    checkVerificationGate,
-    clickButtonByText,
-    fetchMediaAsDataUrl,
-    fetchVideoAsBlob,
-    focusAndFillInput,
-    requireDesktopBrowser,
-    sleepAbortable,
-    snapshotPageMedia,
-    submitComposerPrompt,
-    uploadReferenceImagesToTab,
-    waitForPageReady,
-} from "./dom-utils";
+export const FLOW_UNUSUAL_ACTIVITY_CODE = "flow-unusual-activity";
 
-const FLOW_INPUT_SELECTORS = [
-    'textarea[placeholder*="描述" i]',
-    'textarea[placeholder*="prompt" i]',
-    'textarea[placeholder*="describe" i]',
-    'textarea[placeholder*="generate" i]',
-    'textarea[aria-label*="prompt" i]',
-    '[contenteditable="true"][data-placeholder*="描述"]',
-    '[role="textbox"][contenteditable="true"]',
-    'div[contenteditable="true"][data-slate-editor="true"]',
-    '[contenteditable="plaintext-only"]',
-    'div[contenteditable="true"]',
-    "textarea",
-];
+const FLOW_PROBE = `
+  if (host.includes('accounts.google') || path.includes('servicelogin')) {
+    return { loggedIn: false, reason: '当前停留在 Google 登录页，请先登录 Google 账号。' };
+  }
+  const signInBtn = [...document.querySelectorAll('a, button')].find((el) => visibleEl(el) && /^(sign in|登录)$/i.test((el.textContent || '').trim()));
+  if (signInBtn) {
+    return { loggedIn: false, reason: 'Google Flow 尚未登录，请点「在项目浏览器中打开」登录后重试。' };
+  }
+  const discoveredModels = discover(['Nano Banana Pro', 'Nano Banana 2 Lite', 'Nano Banana 2.1', 'Omni 1.2 Flash', 'Omni 1.1 Flash', 'Veo 3.1']);
+  const hasProject = [...document.querySelectorAll('a[href*="/project/"],flow-project-card,[data-testid*="project-card"],button')].some((el) => visibleEl(el) && (el.matches('a[href*="/project/"],flow-project-card,[data-testid*="project-card"]') || /^(?:add(?:_2)?\\s*|新建\\s*)?(?:new project|create project|start a project|新建项目|新项目|创建项目)$/i.test((el.textContent || '').trim())));
+  const hasGoogleAvatar = Boolean(document.querySelector('[aria-label*="Google Account" i],[aria-label*="Google 帐号"],[aria-label*="Google 账号"],header button[aria-label*="个人资料"],header img[src*="googleusercontent.com"]'));
+  const loggedIn = !hasPw && (hasEditor || hasProject || path.includes('/project/') || hasGoogleAvatar);
+  const flowMemberHit = [...document.querySelectorAll('header [class*="badge" i], header [class*="plan" i], header [class*="tier" i], header [aria-label*="Pro" i], header [aria-label*="Ultra" i], [class*="subscription" i], [class*="membership" i], [class*="plan-badge" i]')]
+    .some((el) => visibleEl(el) && /^(?:google\s*ai\s*)?(?:ultra|pro)(?:\s*会员|\s*plan)?$/i.test((el.textContent || el.getAttribute('aria-label') || '').trim()));
+  return {
+    loggedIn,
+    discoveredModels,
+    ...(flowMemberHit ? { isMember: true } : {}),
+    ...(loggedIn && !hasEditor ? { reason: '已登录 Google Flow，请在打开的标签页进入或新建一个项目以便生图。' } : {}),
+  };
+`;
 
-const FLOW_SEND_SELECTORS = [
-    'button[aria-label*="Generate" i]',
-    'button[aria-label*="Create" i]',
-    'button[aria-label*="Submit" i]',
-    'button[aria-label*="Send" i]',
-    'button[aria-label*="生成"]',
-    'button[aria-label*="发送"]',
-    'button[aria-label*="提交"]',
-    'button[type="submit"]',
-];
+const FLOW_RUNTIME = `
+  const FLOW_FAIL_RE = /我们发现了一些异常活动|unusual activity|本次生成不计费|won't be charged|not charged/i;
+  const FLOW_UNUSUAL_RE = /异常活动|unusual activity|扩展程序|browser extension/i;
+  const FLOW_EDITOR_HINT = /您希望创作什么|想创作什么|What do you want to create|Describe your/i;
+  const listFlowFailCards = () => [...document.querySelectorAll('div, section, article')].filter((el) => {
+    if (!visible(el)) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 120 || r.height < 60 || r.height > 620) return false;
+    const t = normText(el);
+    return t.length > 8 && t.length < 240 && FLOW_FAIL_RE.test(t);
+  }).map((el) => normText(el));
+  const newFlowFailCards = (before, now) => {
+    const left = new Map();
+    for (const t of before) left.set(t, (left.get(t) || 0) + 1);
+    return now.filter((t) => { const n = left.get(t) || 0; if (n > 0) { left.set(t, n - 1); return false; } return true; });
+  };
+  const flowUnusualResult = () => ({
+    status: 'needs-verify',
+    code: ${JSON.stringify(FLOW_UNUSUAL_ACTIVITY_CODE)},
+    message: 'Google Flow 提示「异常活动」（本次不计费）。已改为只用原生输入，刷新标签页后仍出现时请在项目浏览器里手动生成一次或重新登录',
+  });
 
-const FLOW_FILE_INPUT_SELECTORS = ['input[type="file"][accept*="image"]', 'input[type="file"]'];
-
-const FLOW_LOGIN_CONFIG = {
-    siteId: "flow" as const,
-    inputSelectors: FLOW_INPUT_SELECTORS,
-    loginIndicators: [
-        'a[href*="/fx/tools/flow/project/"]',
-        'a[href*="/project/"]',
-        'img[src*="googleusercontent.com"]',
-        'img[src*="storage.googleapis.com"]',
-        'button[aria-label*="Google Account" i]',
-        'a[aria-label*="Google Account" i]',
-        'button[aria-label*="New project" i]',
-        'textarea[placeholder*="prompt" i]',
-        'textarea[placeholder*="generate" i]',
-    ],
-    loggedOutIndicators: [
-        'a[href*="accounts.google.com/ServiceLogin"]',
-        'a[href*="accounts.google.com/v3/signin"]',
-        'button[aria-label*="Sign in" i]',
-    ],
-};
-
-async function ensureFlowWorkspace(env: WebDriverTaskEnv): Promise<void> {
-    await waitForPageReady(env.tabId, 20000, env.signal);
-    const gate = await checkVerificationGate(env.tabId);
-    if (gate.blocked) {
-        throw new WebChannelError(
-            gate.kind === "captcha" ? "NEEDS_VERIFICATION" : "NOT_LOGGED_IN",
-            gate.reason || "请先在内置浏览器中登录 Google Flow 账号",
-            "flow",
-        );
-    }
-
-    // Wait briefly on cold-started tabs for Flow's SPA workspace or "New project" button to hydrate.
-    let hasPromptInput = false;
-    const hydrateDeadline = Date.now() + 8000;
-    while (Date.now() < hydrateDeadline) {
-        assertNotAborted(env.signal);
-        hasPromptInput = await requireDesktopBrowser("flow").evalScript<boolean>({
-            tabId: env.tabId,
-            script: `(() => {
-                const sels = ${JSON.stringify(FLOW_INPUT_SELECTORS)};
-                return sels.some((s) => {
-                    try {
-                        const el = document.querySelector(s);
-                        if (!el) return false;
-                        const r = el.getBoundingClientRect();
-                        return r.width > 40 && r.height > 20;
-                    } catch { return false; }
-                });
-            })()`,
-        }).catch(() => false);
-        if (hasPromptInput) break;
-        const hasProjectBtn = await requireDesktopBrowser("flow").evalScript<boolean>({
-            tabId: env.tabId,
-            script: `(() => {
-                const txt = (document.body?.innerText || '').toLowerCase();
-                return txt.includes('new project') || txt.includes('create with flow') || txt.includes('新建项目');
-            })()`,
-        }).catch(() => false);
-        if (hasProjectBtn) break;
-        await sleepAbortable(350, env.signal);
-    }
-
-    if (env.autoNewChat || !hasPromptInput) {
-        const entered = await clickButtonByText(env.tabId, ["new project", "create with flow", "新建项目", "开始创作"]);
-        if (entered) {
-            await sleepAbortable(1800, env.signal);
-            await waitForPageReady(env.tabId, 15000, env.signal);
-        }
-    }
-}
-
-async function selectFlowModeAndModel(env: WebDriverTaskEnv, kind: "image" | "video", modelId: string, hasRefs: boolean): Promise<void> {
-    if (kind === "image") {
-        await clickButtonByText(env.tabId, ["images", "文生图"], undefined, { minYRatio: 0.45 }).catch(() => {});
-        await sleepAbortable(350, env.signal);
-        const modelLabels: Record<string, string[]> = {
-            "imagen-4": ["imagen 4"],
-            "nano-banana-pro": ["nano banana pro"],
-            "nano-banana-2": ["nano banana 2"],
-        };
-        if (modelLabels[modelId]) {
-            await clickButtonByText(env.tabId, modelLabels[modelId], undefined, { minYRatio: 0.35 }).catch(() => {});
-            await sleepAbortable(250, env.signal);
-        }
-    } else {
-        if (hasRefs) {
-            await clickButtonByText(env.tabId, ["frames to video", "ingredients to video", "图生视频", "首尾帧"], undefined, { minYRatio: 0.45 }).catch(() => {});
-        } else {
-            await clickButtonByText(env.tabId, ["text to video", "文生视频"], undefined, { minYRatio: 0.45 }).catch(() => {});
-        }
-        await sleepAbortable(350, env.signal);
-        const modelLabels: Record<string, string[]> = {
-            "veo-3-fast": ["veo 3 - fast", "veo 3 fast", "veo 3.1 - fast"],
-            "veo-3-quality": ["veo 3 - quality", "veo 3 quality", "veo 3.1 - quality"],
-            "veo-2-fast": ["veo 2 - fast", "veo 2 fast"],
-        };
-        if (modelLabels[modelId]) {
-            await clickButtonByText(env.tabId, modelLabels[modelId], undefined, { minYRatio: 0.35 }).catch(() => {});
-            await sleepAbortable(250, env.signal);
-        }
-    }
-}
-
-async function tryFlowAspectRatio(tabId: string, ratio: string | undefined, signal?: AbortSignal) {
-    if (!ratio || ratio === "auto") return;
-    const patterns =
-        ratio === "9:16" || ratio === "3:4" || ratio === "2:3"
-            ? ["portrait", "9:16", "竖屏"]
-            : ratio === "16:9" || ratio === "4:3" || ratio === "3:2"
-              ? ["landscape", "16:9", "横屏"]
-              : ratio === "1:1"
-                ? ["square", "1:1", "方形"]
-                : [ratio];
-    await clickButtonByText(tabId, patterns).catch(() => {});
-    await sleepAbortable(200, signal);
-}
-
-async function tryFlowContextMenuDownload(
-    tabId: string,
-    targetImgUrl: string,
-    mode: "2k" | "1k",
-    signal?: AbortSignal,
-): Promise<{ mimeType: string; dataBase64: string } | null> {
-    const api = requireDesktopBrowser("flow");
-    // Step 1: Open the context menu on the newly generated image card.
-    const openedMenu = await api.evalScript<boolean>({
-        tabId,
-        script: `(() => {
-            const targetUrl = ${JSON.stringify(targetImgUrl)};
-            const imgs = Array.from(document.querySelectorAll('img')).filter((img) => {
-                const s = img.currentSrc || img.src || '';
-                const r = img.getBoundingClientRect();
-                return s === targetUrl && r.width >= 60 && r.height >= 60;
-            });
-            imgs.sort((a, b) => {
-                const ra = a.getBoundingClientRect();
-                const rb = b.getBoundingClientRect();
-                const rowDiff = Math.round(ra.top / 40) - Math.round(rb.top / 40);
-                if (rowDiff !== 0) return rowDiff;
-                return ra.left - rb.left;
-            });
-            const img = imgs[0];
-            if (!img) return false;
-            img.scrollIntoView({ block: 'center', inline: 'center' });
-            const r = img.getBoundingClientRect();
-            const cx = Math.round(r.left + r.width / 2);
-            const cy = Math.round(r.top + r.height / 2);
-            img.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true, view: window, button: 2, buttons: 2, clientX: cx, clientY: cy }));
-            return true;
-        })()`,
-    }).catch(() => false);
-    if (!openedMenu) return null;
-
-    await sleepAbortable(420, signal);
-
-    // Step 2: Hover & click the "下载" / "Download" item in Flow's context menu to reveal the 1K / 2K / 4K submenu.
-    const openedSubmenu = await api.evalScript<boolean>({
-        tabId,
-        script: `(() => {
-            const items = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, div')).filter((el) => {
-                const s = getComputedStyle(el);
-                if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-                const r = el.getBoundingClientRect();
-                if (r.width < 40 || r.height < 20 || r.width > 340 || r.height > 72) return false;
-                const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                return txt === '下载' || txt === 'download' || (txt.startsWith('下载') && txt.length <= 8) || (txt.startsWith('download') && txt.length <= 14);
-            });
-            const pick = items[items.length - 1];
-            if (!pick) return false;
-            const r = pick.getBoundingClientRect();
-            const cx = Math.round(r.left + r.width / 2);
-            const cy = Math.round(r.top + r.height / 2);
-            try { pick.dispatchEvent(new PointerEvent('pointerenter', { bubbles: true, clientX: cx, clientY: cy })); } catch {}
-            try { pick.dispatchEvent(new PointerEvent('pointerover', { bubbles: true, clientX: cx, clientY: cy })); } catch {}
-            try { pick.dispatchEvent(new MouseEvent('mouseenter', { bubbles: true, clientX: cx, clientY: cy })); } catch {}
-            try { pick.dispatchEvent(new MouseEvent('mouseover', { bubbles: true, clientX: cx, clientY: cy })); } catch {}
-            pick.click();
-            return true;
-        })()`,
-    }).catch(() => false);
-    if (!openedSubmenu) {
-        await api.evalScript({ tabId, script: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))` }).catch(() => {});
-        return null;
-    }
-
-    await sleepAbortable(450, signal);
-
-    // Step 3: Arm download capture and click strictly the requested resolution ("2k" or "1k").
-    const downloadTimeoutMs = mode === "2k" ? 24000 : 18000;
-    const { captureId } = await api.armDownload({ tabId, timeoutMs: downloadTimeoutMs });
-    try {
-        const pickedResolution = await api.evalScript<string>({
-            tabId,
-            script: `(() => {
-                const wantMode = ${JSON.stringify(mode)};
-                const candidates = Array.from(document.querySelectorAll('[role="menuitem"], [role="option"], button, li, div')).filter((el) => {
-                    const s = getComputedStyle(el);
-                    if (s.display === 'none' || s.visibility === 'hidden' || Number(s.opacity) === 0) return false;
-                    if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
-                    const r = el.getBoundingClientRect();
-                    if (r.width < 40 || r.height < 24 || r.width > 340 || r.height > 96) return false;
-                    const txt = (el.innerText || el.textContent || '').trim().toLowerCase();
-                    if (!txt || txt.length > 48) return false;
-                    return txt.includes('2k') || txt.includes('1k') || txt.includes('原始尺寸') || txt.includes('original');
-                });
-                const isUpgradeLocked = (el) => {
-                    const txt = (el.innerText || el.textContent || '').toLowerCase();
-                    return txt.includes('升级') || txt.includes('upgrade');
-                };
-                const pickBest = (predicate) => {
-                    const matched = candidates.filter((el) => predicate(el) && !isUpgradeLocked(el));
-                    if (!matched.length) return null;
-                    matched.sort((a, b) => {
-                        const ra = a.getBoundingClientRect();
-                        const rb = b.getBoundingClientRect();
-                        return ra.width * ra.height - rb.width * rb.height;
-                    });
-                    return matched[0];
-                };
-                const chosen = wantMode === '2k'
-                    ? pickBest((el) => (el.innerText || el.textContent || '').toLowerCase().includes('2k'))
-                    : pickBest((el) => {
-                        const t = (el.innerText || el.textContent || '').toLowerCase();
-                        return t.includes('1k') || t.includes('原始尺寸') || t.includes('original');
-                    });
-                if (!chosen) return '';
-                chosen.click();
-                return wantMode;
-            })()`,
-        }).catch(() => "");
-
-        if (!pickedResolution) {
-            await api.cancelDownload({ captureId }).catch(() => {});
-            await api.evalScript({ tabId, script: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))` }).catch(() => {});
-            return null;
-        }
-
-        // Race waitDownload against a fast toast watcher so Flow's "高清重塑失败！" error aborts 2K immediately
-        // instead of stalling for 24-55s, allowing instant fallback to 1K original download.
-        let stopWatching = false;
-        const downloadPromise = api
-            .waitDownload({ captureId })
-            .then((res) => ({ kind: "download" as const, res }))
-            .catch(() => ({ kind: "download" as const, res: null }));
-
-        const toastWatchPromise = (async () => {
-            if (mode !== "2k") {
-                return await new Promise<{ kind: "toast-error" }>(() => {});
-            }
-            const deadline = Date.now() + downloadTimeoutMs;
-            while (!stopWatching && Date.now() < deadline) {
-                await sleepAbortable(650, signal).catch(() => {});
-                if (stopWatching) break;
-                const failed = await api.evalScript<boolean>({
-                    tabId,
-                    script: `(() => {
-                        const txt = (document.body?.innerText || '').toLowerCase();
-                        const hasFail = txt.includes('高清重塑失败') || txt.includes('upscale failed') || txt.includes('failed to upscale') || txt.includes('放大失败');
-                        if (hasFail) {
-                            const closeBtns = Array.from(document.querySelectorAll('button, [role="button"]')).filter((b) => {
-                                const t = (b.innerText || b.textContent || '').trim().toLowerCase();
-                                return t === '关闭' || t === 'close' || t === 'dismiss';
-                            });
-                            closeBtns.forEach((b) => { try { b.click(); } catch {} });
-                        }
-                        return hasFail;
-                    })()`,
-                }).catch(() => false);
-                if (failed) return { kind: "toast-error" as const };
-            }
-            return { kind: "toast-error" as const };
-        })();
-
-        const outcome = await Promise.race([downloadPromise, toastWatchPromise]);
-        stopWatching = true;
-
-        if (outcome.kind === "download" && outcome.res?.ok && outcome.res.dataBase64) {
-            return { mimeType: outcome.res.mimeType, dataBase64: outcome.res.dataBase64 };
-        }
-        await api.cancelDownload({ captureId }).catch(() => {});
-        await api.evalScript({ tabId, script: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))` }).catch(() => {});
-        return null;
-    } catch {
-        await api.cancelDownload({ captureId }).catch(() => {});
-        await api.evalScript({ tabId, script: `document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }))` }).catch(() => {});
-        return null;
-    }
-}
-
-async function tryDownloadNewestMedia(tabId: string, kind: "image" | "video"): Promise<{ mimeType: string; dataBase64: string } | null> {
-    const api = requireDesktopBrowser("flow");
-    const hasDownloadBtn = await api.evalScript<{ found: boolean; x?: number; y?: number }>({
-        tabId,
-        script: `(() => {
-            const buttons = Array.from(document.querySelectorAll('button, a, [role="button"]')).filter((el) => {
-                const s = getComputedStyle(el);
-                if (s.display === 'none' || s.visibility === 'hidden') return false;
-                const r = el.getBoundingClientRect();
-                if (r.width < 12 || r.height < 12) return false;
-                const txt = ((el.innerText || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.getAttribute('title') || '')).toLowerCase();
-                return txt.includes('download') || txt.includes('下载') || txt.includes('original');
-            });
-            const pick = buttons[buttons.length - 1];
-            if (!pick) return { found: false };
-            const r = pick.getBoundingClientRect();
-            return { found: true, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
-        })()`,
+  const flowPickEditor = () => {
+    const cands = [...document.querySelectorAll('textarea, div[contenteditable="true"], [role="textbox"][contenteditable="true"]')].filter((el) => {
+      const r = el.getBoundingClientRect();
+      return r.width > 80 && r.height > 14 && el.getAttribute('aria-hidden') !== 'true';
     });
-    if (!hasDownloadBtn.found || typeof hasDownloadBtn.x !== "number" || typeof hasDownloadBtn.y !== "number") {
-        return null;
-    }
+    const hintOf = (el) => {
+      const ph = el.querySelector('[data-placeholder]');
+      return [el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('data-placeholder'), ph && ph.getAttribute('data-placeholder')].filter(Boolean).join(' ');
+    };
+    return cands.find((el) => FLOW_EDITOR_HINT.test(hintOf(el))) || pickEditor();
+  };
 
-    const { captureId } = await api.armDownload({ tabId, timeoutMs: kind === "video" ? 60000 : 25000 });
+  const ensureFlowProjectEditor = async () => {
+    for (let i = 0; i < 55; i += 1) { const ed = flowPickEditor(); if (ed) return ed; await sleep(400); }
+    return null;
+  };
+
+  const flowOpenLayer = () => [...document.querySelectorAll('[data-radix-popper-content-wrapper], [role="dialog"], [role="menu"], [role="listbox"], .cdk-overlay-pane, [data-floating-ui-portal], [popover]')].filter(visible).pop() || null;
+  const flowComposerButtons = (editor) => {
+    let row = editor.parentElement;
+    for (let i = 0; i < 7 && row && row.parentElement; i += 1) {
+      if (row.querySelectorAll('button, [role="button"]').length >= 3) break;
+      row = row.parentElement;
+    }
+    return row ? [...row.querySelectorAll('button, [role="button"]')].filter(visible) : [];
+  };
+  const FLOW_CHIP_RE = /Nano Banana|Imagen|Veo|Omni|\\b[x×][1-4]\\b|图片|视频|Image|Video|360p|720p/i;
+  const flowSettingsChip = (editor) => {
+    const label = (el) => [normText(el), el.getAttribute('aria-label'), el.title].join(' ');
+    const model = (el) => /Nano Banana|Imagen|Veo|Omni/i.test(label(el));
+    const trigger = [...(editor.closest('flow-prompt-box') || document).querySelectorAll('button.settings-trigger-button, button[aria-label="设置触发器"]')].find(visible);
+    if (trigger) return trigger;
+    const row = flowComposerButtons(editor);
+    return row.find(model) || [...document.querySelectorAll('button, [role="button"]')]
+      .find((el) => visible(el) && model(el) && el.getBoundingClientRect().top >= window.innerHeight * 0.42)
+      || row.find((el) => el.hasAttribute('aria-haspopup') && FLOW_CHIP_RE.test(label(el))) || null;
+  };
+  const flowIsWordChar = (ch) => !!ch && /[a-z0-9.]/i.test(ch);
+  const flowMatchesLabel = (text, label) => {
+    const t = String(text || '').toLowerCase().trim();
+    const l = String(label || '').toLowerCase().trim();
+    if (!t || !l) return false;
+    if (t === l) return true;
+    let pos = 0;
+    while ((pos = t.indexOf(l, pos)) !== -1) {
+      const before = pos > 0 ? t[pos - 1] : '';
+      const after = pos + l.length < t.length ? t[pos + l.length] : '';
+      if (!flowIsWordChar(before) && !flowIsWordChar(after)) return true;
+      pos += l.length;
+    }
+    return false;
+  };
+  const flowFindExact = (root, selector, labels, exclude) => {
+    const want = labels.map((l) => String(l).toLowerCase());
+    return [...root.querySelectorAll(selector)].filter((el) => visible(el) && el !== exclude && !(exclude && exclude.contains(el)))
+      .find((el) => want.includes(normText(el).toLowerCase())) || null;
+  };
+  const flowFindOption = (roots, selector, labels, exclude) => {
+    for (const root of roots.filter(Boolean)) {
+      const exact = flowFindExact(root, selector, labels, exclude);
+      if (exact) return exact;
+    }
+    for (const root of roots.filter(Boolean)) {
+      const list = [...root.querySelectorAll(selector)].filter((el) => visible(el) && el !== exclude && !(exclude && exclude.contains(el)));
+      // Prefer leaf option nodes whose normalized text contains a boundary-matched model label (e.g. "🍌 Nano Banana Pro").
+      const leaf = list.find((el) => !el.querySelector(selector) && labels.some((l) => flowMatchesLabel(normText(el), l)));
+      if (leaf) return leaf;
+      const any = list.find((el) => labels.some((l) => flowMatchesLabel(normText(el), l)));
+      if (any) return any;
+    }
+    return null;
+  };
+  const flowPromptSettings = () => [...document.querySelectorAll('flow-prompt-box-settings')].find(visible);
+  const flowPanel = (chip) => {
+    const settings = flowPromptSettings();
+    if (settings) return settings;
+    const controlled = chip && document.getElementById(chip.getAttribute('aria-controls') || '');
+    if (controlled && visible(controlled)) return controlled;
+    return flowOpenLayer();
+  };
+  const waitFlowControl = async (find, maxMs = 4000) => {
+    const steps = Math.max(1, Math.ceil(maxMs / 160));
+    for (let i = 0; i < steps; i++) {
+      const el = find();
+      if (el) return el;
+      await sleep(160);
+    }
+    return null;
+  };
+  const ratioControls = 'button, [role="button"], [role="radio"], [role="option"], [role="tab"], [role="menuitem"], [role="menuitemradio"], [data-value], [tabindex], label';
+  const flowRatioOf = (el) => {
+    const labels = [el.querySelector('.toggle-text'), el, ...el.querySelectorAll('[aria-label], [title], [data-value], svg title, i, span')];
+    for (const label of labels.filter(Boolean)) {
+      for (const value of [label.getAttribute('aria-label'), label.getAttribute('title'), label.getAttribute('data-value'), normText(label)]) {
+        const text = (value || '').normalize('NFKC');
+        const match = text.match(/(?:crop_|aspect_ratio_)([0-9]+)_([0-9]+)(?![0-9])/i)
+          || text.match(/(?:^|[^0-9])([0-9]+)\\s*[:∶]\\s*([0-9]+)(?![0-9])/);
+        if (match) return match[1] + ':' + match[2];
+      }
+    }
+    return '';
+  };
+  const ratioSemanticControls = 'button, [role="button"], [role="radio"], [role="option"], [role="tab"], [role="menuitem"], [role="menuitemradio"], label';
+  const findFlowRatio = (root, chip, target) => {
+    if (!root) return null;
+    const group = root.querySelector('flow-toggles[aria-label="宽高比"], flow-toggles[aria-label="Aspect ratio" i]');
+    for (const el of (group || root).querySelectorAll(ratioControls)) {
+      if (!visible(el) || el === chip || chip.contains(el) || el.contains(chip) || el.querySelector(ratioSemanticControls)) continue;
+      if (root === document && el.closest('aside, nav, [role="navigation"]')) continue;
+      if (flowRatioOf(el) === target) return el;
+    }
+    return null;
+  };
+  const flowPick = async (chip, selector, labels) => {
+    const panel = flowPanel(chip);
+    const hit = flowFindExact(panel || document, selector, labels, chip);
+    if (!panel && hit?.closest('aside, nav, [role="navigation"]')) return null;
+    if (hit && !isOn(hit)) { await tClick(hit); await sleep(240); }
+    return hit;
+  };
+  const flowSetSlider = async (target) => {
+    const root = flowOpenLayer() || document;
+    const slider = [...root.querySelectorAll('input[type="range"], [role="slider"]')].filter(visible).pop();
+    if (!slider) return false;
+    const read = () => Number(slider.getAttribute('aria-valuenow') ?? slider.value);
+    await tClick(slider);
+    await sleep(150);
+    for (let i = 0; i < 30; i += 1) {
+      const v = read();
+      if (!Number.isFinite(v) || v === target) break;
+      await tKey(v < target ? 'ArrowUp' : 'ArrowDown');
+      await sleep(90);
+    }
+    return read() === target;
+  };
+  const flowCloseLayers = async (chip) => {
+    if (chip && flowPromptSettings()) { await tClick(chip); await sleep(200); }
+    for (let i = 0; i < 3 && (flowOpenLayer() || flowPicker()); i += 1) { await tEscape(); await sleep(200); }
+    if (chip && visible(chip) && (chip.getAttribute('aria-expanded') === 'true' || chip.getAttribute('data-state') === 'open')) { await tClick(chip); await sleep(200); }
+  };
+
+  const applyFlowConfig = async (cfg, editor) => {
+    const chip = await waitFlowControl(() => flowSettingsChip(editor.isConnected ? editor : flowPickEditor() || editor));
+    if (!chip) throw new Error('未找到 Google Flow 提示框旁的模型设置按钮');
+    const settingsOpen = () => chip && (chip.getAttribute('aria-expanded') === 'true' || chip.getAttribute('data-state') === 'open');
+    if (!flowPromptSettings() && !settingsOpen()) {
+      try { await tClick(chip); }
+      catch (err) {
+        if (!String(err).includes('响应超时') || !(settingsOpen() || flowPromptSettings())) throw err;
+      }
+      await waitFlowControl(() => flowPanel(chip) || (cfg.ratio && findFlowRatio(document, chip, cfg.ratio)));
+    }
+    const opts = 'button, [role="tab"], [role="radio"], [role="option"], [role="menuitem"], [role="menuitemradio"], label, div[tabindex]';
+    const btns = 'button, [role="radio"], [role="option"], [role="menuitemradio"], label';
+    const chipText = normText(chip);
+    const selectModel = async (ddRe) => {
+      if (!cfg.modelLabel || flowMatchesLabel(chipText, cfg.modelLabel)) return;
+      const modelRoots = () => [flowOpenLayer(), flowPanel(chip), document];
+      const findModelHit = () => flowFindOption(modelRoots(), opts + ', [role="menuitem"], [role="option"]', [cfg.modelLabel], chip);
+      let hit = findModelHit();
+      if (!hit) {
+        const findDd = () => [...(flowPanel(chip) || flowOpenLayer() || document).querySelectorAll('button, [role="combobox"], [aria-haspopup="listbox"], [aria-haspopup="menu"]')]
+          .filter((el) => visible(el) && el !== chip && !chip.contains(el))
+          .find((el) => ddRe.test(normText(el)));
+        const dd = findDd();
+        if (dd) {
+          await tClick(dd);
+          if (!(await waitFlowControl(() => { hit = findModelHit(); return !!hit; }, 2400))) {
+            await tClick(dd);
+            await waitFlowControl(() => { hit = findModelHit(); return !!hit; }, 1600);
+          }
+        }
+      }
+      if (!hit) {
+        await tEscape();
+        await sleep(150);
+        throw new Error('发送前校验失败：未在 Google Flow 模型菜单中找到 ' + cfg.modelLabel);
+      }
+      await tClick(hit);
+      await waitFlowControl(() => {
+        const curDd = [...(flowPanel(chip) || flowOpenLayer() || document).querySelectorAll('button, [role="combobox"]')].find((el) => visible(el) && el !== chip && ddRe.test(normText(el)));
+        return flowMatchesLabel(normText(chip), cfg.modelLabel) || !!(curDd && flowMatchesLabel(normText(curDd), cfg.modelLabel));
+      }, 2400);
+      await sleep(220);
+    };
+    if (cfg.kind === 'image') {
+      await flowPick(chip, 'button, [role="tab"], [role="radio"]', ['图片', 'Image']);
+      await selectModel(/Nano Banana|Imagen|模型|Model/i);
+      if (/^[0-9]+:[0-9]+$/.test(cfg.ratio || '')) {
+        const findRatio = () => findFlowRatio(flowPanel(chip) || document, chip, cfg.ratio);
+        let ratio = await waitFlowControl(findRatio);
+        if (!ratio) {
+          const panel = flowPanel(chip);
+          const picker = panel && [...panel.querySelectorAll('flow-aspect-ratio-menu button, button.aspect-ratio-menu-trigger, [aria-haspopup], [role="combobox"]')]
+            .find((el) => visible(el) && /比例|宽高比|aspect ratio/i.test([el.getAttribute('aria-label'), el.title, normText(el)].join(' ')) && el.getAttribute('aria-expanded') !== 'true');
+          if (picker) {
+            await tClick(picker);
+            ratio = await waitFlowControl(() => findFlowRatio(flowOpenLayer(), chip, cfg.ratio));
+          }
+        }
+        if (!ratio) throw new Error('未在 Google Flow 参数面板找到比例 ' + cfg.ratio);
+        if (!isOn(ratio)) {
+          await sleep(120);
+          try { await tClick(ratio); }
+          catch (err) {
+            if (!String(err).includes('响应超时') || !(isOn(findRatio()) || isOn(ratio))) throw err;
+          }
+          const radioKeys = ['aria-checked', 'aria-pressed', 'aria-selected'];
+          if (ratio.isConnected && radioKeys.some((key) => ratio.hasAttribute(key))) {
+            const ok = await waitFlowControl(() => !ratio.isConnected || isOn(findRatio()) || isOn(ratio), 800);
+            if (!ok) {
+              // Dismiss any lingering dropdown backdrop and retry clicking the ratio tile once.
+              const retryTarget = findRatio() || ratio;
+              if (retryTarget && visible(retryTarget)) {
+                await tClick(retryTarget);
+              }
+              if (!(await waitFlowControl(() => !retryTarget?.isConnected || isOn(findRatio()) || isOn(retryTarget), 2000))) {
+                throw new Error('Google Flow 未选中比例 ' + cfg.ratio);
+              }
+            }
+          }
+          await sleep(240);
+        }
+      }
+      if (cfg.count) await flowPick(chip, btns, ['x' + cfg.count, '×' + cfg.count]);
+      if (cfg.modelId === 'nano-banana-2.1' && cfg.thinkingLevel) {
+        const map = { low: ['低', 'Low'], medium: ['中', 'Medium'], high: ['高', 'High'] };
+        await flowPick(chip, btns, map[cfg.thinkingLevel] || ['高', 'High']);
+      }
+    } else if (cfg.kind === 'video') {
+      await flowPick(chip, 'button, [role="tab"], [role="radio"]', ['视频', 'Video']);
+      if (cfg.videoMode) await flowPick(chip, 'button, [role="tab"], [role="radio"]', cfg.videoMode === 'frames' ? ['帧', 'Frames'] : ['素材', '全能参考', 'Ingredients', 'Omni']);
+      if (cfg.ratio) await flowPick(chip, btns, [cfg.ratio]);
+      await selectModel(/Omni|Veo|模型|Model/i);
+      await flowPick(chip, btns, [cfg.size === '360p' ? '360p' : '720p']);
+      if (cfg.durationSec && !(await flowPick(chip, btns, [cfg.durationSec + ' 秒', cfg.durationSec + '秒', cfg.durationSec + 's']))) {
+        await flowSetSlider(Number(cfg.durationSec));
+      }
+      if (cfg.count) await flowPick(chip, btns, ['x' + cfg.count, '×' + cfg.count]);
+    }
+    await flowCloseLayers(chip);
+  };
+
+  const listFlowGalleryImages = () => [...document.querySelectorAll('img')].filter((img) => {
+    if (!visible(img) || img.closest('[contenteditable], [role="menu"], [role="dialog"]')) return false;
+    const r = img.getBoundingClientRect();
+    return r.width >= 80 && r.height >= 80;
+  });
+  const openFlowCardMenu = async (mediaEl, exactMenu = false) => {
+    await tMove(mediaEl);
+    await sleep(300);
+    let card = mediaEl.parentElement;
+    let more = null;
+    for (let i = 0; i < 6 && card && card !== document.body; i += 1) {
+      const cr = card.getBoundingClientRect();
+      if (exactMenu && card.querySelectorAll('img').length > 1) break;
+      if (cr.width > window.innerWidth * 0.85 && cr.height > window.innerHeight * 0.85) break;
+      const cardBtns = [...card.querySelectorAll('button, [role="button"]')].filter(visible);
+      const menuPattern = exactMenu ? /更多|more|⋯|⋮/i : /更多|more|下载|download|⋯|⋮/i;
+      more = cardBtns.find((b) => menuPattern.test([b.getAttribute('aria-label'), b.title, normText(b)].join(' ')));
+      if (more) break;
+      card = card.parentElement;
+    }
+    if (!more && card && !exactMenu) {
+      const cardBtns = [...card.querySelectorAll('button, [role="button"]')].filter(visible);
+      more = cardBtns[cardBtns.length - 1] || null;
+    }
+    if (!more) return false;
+    await tClick(more);
+    await sleep(380);
+    return true;
+  };
+  ${FLOW_REFERENCE_INPUTS}
+
+  const FLOW_UPSCALE_FAIL_RE = /高清重塑失败|upscale\s*failed|failed\s*to\s*upscale|放大失败/i;
+  const findFlowUpscaleFailToasts = () => [...document.querySelectorAll('[role="alert"], [role="status"], [class*="toast" i], [class*="snackbar" i]')]
+    .filter((el) => visible(el) && FLOW_UPSCALE_FAIL_RE.test(normText(el)));
+  const countFlowUpscaleBodyFails = () => {
+    if (findFlowUpscaleFailToasts().length) return 0;
+    const matches = String(document.body?.innerText || '').slice(-800).match(/高清重塑失败|upscale\s*failed|failed\s*to\s*upscale|放大失败/ig);
+    return matches ? matches.length : 0;
+  };
+  const dismissFlowUpscaleFailToasts = async () => {
+    for (const toast of findFlowUpscaleFailToasts()) {
+      const closeBtn = [...toast.querySelectorAll('button, [role="button"]')].find((b) => visible(b) && /^(?:关闭|close|dismiss|×|x)$/i.test(normText(b) || b.getAttribute('aria-label') || ''));
+      if (closeBtn) { await tClick(closeBtn).catch(() => {}); await sleep(120); }
+    }
+  };
+
+  /** 2K/4K、1080p/4K/GIF 原生下载，遇到「高清重塑失败」提示立即取消；外层对 2K 自动重试后再回落 1K。 */
+  const triggerFlowDownload = async (mediaEl, tierValue, fallbackMime, waitBudgetMs = 115000) => {
+    const tierKey = tierValue === '270p-gif' ? '270p' : tierValue;
+    const waitMs = Math.max(8000, Number(waitBudgetMs) || 115000);
+    await dismissFlowUpscaleFailToasts();
+    await tDownloadArm(waitMs + 5000);
     try {
-        await api.cdpInput({ tabId, action: "click", x: hasDownloadBtn.x, y: hasDownloadBtn.y });
-        const downloaded = await api.waitDownload({ captureId });
-        if (downloaded.ok && downloaded.dataBase64) {
-            return { mimeType: downloaded.mimeType, dataBase64: downloaded.dataBase64 };
+      if (!(await openFlowCardMenu(mediaEl))) throw new Error('未能打开 Google Flow 作品卡片菜单，请在项目浏览器标签页确认界面布局');
+      const dlTrigger = [...document.querySelectorAll('[role="menuitem"], [role="option"], button, li')]
+        .filter((el) => {
+          if (!visible(el)) return false;
+          const t = normText(el);
+          return t.length > 0 && t.length < 32 && /(?:^|[^a-z])(下载|Download)(?:$|[^a-z])/i.test(t) && !/1K|2K|4K|720p|1080p/i.test(t);
+        })
+        .sort((a, b) => normText(a).length - normText(b).length)[0] || null;
+      if (dlTrigger) { await tMove(dlTrigger); await sleep(320); }
+      const tierRe = new RegExp('(?:^|[^a-z0-9])' + escRe(tierKey) + '(?:$|[^a-z0-9])', 'i');
+      const startsRe = new RegExp('^' + escRe(tierKey) + '(?:$|[^a-z0-9])', 'i');
+      const findTierOpt = () => {
+        const raw = [...document.querySelectorAll('[role="menuitem"], [role="option"], button, li')].filter((el) => {
+          if (!visible(el)) return false;
+          const r = el.getBoundingClientRect();
+          const t = normText(el);
+          return r.height > 0 && r.height <= 96 && t.length > 0 && t.length < 48 && tierRe.test(t);
+        });
+        const leaves = raw.filter((el) => !raw.some((other) => other !== el && el.contains(other)));
+        const starts = leaves.filter((el) => startsRe.test(normText(el)));
+        return (starts.length ? starts : leaves).sort((a, b) => normText(a).length - normText(b).length)[0] || null;
+      };
+      let opt = findTierOpt();
+      if (!opt && dlTrigger) { await tClick(dlTrigger); await sleep(380); opt = findTierOpt(); }
+      if (!opt) { throw new Error('未能打开 Google Flow 的 ' + tierValue + ' 下载菜单，请在项目浏览器标签页确认界面布局'); }
+      if (/升级|Upgrade/i.test(normText(opt)) || opt.getAttribute('aria-disabled') === 'true' || opt.disabled) {
+        throw Object.assign(new Error('当前 Google Flow 账号未解锁 ' + tierValue + ' 高清重塑下载（需升级会员），请切换至 2K / 720p 或 1K'), { flowUpgradeRequired: true });
+      }
+      const beforeToasts = new Set(findFlowUpscaleFailToasts());
+      const beforeBodyFailCount = countFlowUpscaleBodyFails();
+      const hasNewUpscaleFail = () => findFlowUpscaleFailToasts().some((el) => !beforeToasts.has(el)) || countFlowUpscaleBodyFails() > beforeBodyFailCount;
+      await tClick(opt);
+      const isUpscale = tierValue === '2K' || tierValue === '4K' || tierValue === '1080p';
+      let token = '';
+      if (isUpscale) {
+        if (typeof tDownloadPoll === 'function') {
+          const end = Date.now() + waitMs;
+          let failed = false;
+          while (Date.now() < end) {
+            if (hasNewUpscaleFail()) { failed = true; break; }
+            const polled = await tDownloadPoll();
+            if (polled) { token = polled; break; }
+            await sleep(400);
+          }
+          if (failed) {
+            await tDownloadCancel().catch(() => {});
+            await dismissFlowUpscaleFailToasts();
+            await flowCloseLayers(null);
+            return null;
+          }
+          if (!token) throw new Error('等待网页下载超时');
+        } else {
+          let stopped = false;
+          const dlPromise = tDownloadTake(waitMs).then((tk) => ({ kind: 'ok', tk })).catch((err) => ({ kind: 'err', err }));
+          const watchPromise = (async () => {
+            const end = Date.now() + waitMs;
+            while (!stopped && Date.now() < end) {
+              await sleep(500);
+              if (stopped) break;
+              if (hasNewUpscaleFail()) return { kind: 'upscale-failed' };
+            }
+            return { kind: 'timeout' };
+          })();
+          const outcome = await Promise.race([dlPromise, watchPromise]);
+          stopped = true;
+          if (outcome.kind === 'ok' && outcome.tk) {
+            token = outcome.tk;
+          } else if (outcome.kind === 'upscale-failed') {
+            await tDownloadCancel().catch(() => {});
+            await dismissFlowUpscaleFailToasts();
+            await flowCloseLayers(null);
+            return null;
+          } else {
+            throw (outcome.err instanceof Error ? outcome.err : new Error('等待网页下载失败'));
+          }
         }
-        return null;
-    } catch {
-        await api.cancelDownload({ captureId }).catch(() => {});
-        return null;
+      } else {
+        token = await tDownloadTake(waitMs);
+      }
+      return { nativeFile: token, url: '', dataUrl: '', mime: fallbackMime };
+    } catch (err) {
+      await tDownloadCancel().catch(() => {});
+      await flowCloseLayers(null).catch(() => {});
+      throw err;
     }
-}
+  };
 
-export const flowDriver: WebSiteDriver = {
-    siteId: "flow",
+  ${FLOW_VERIFY_CONFIG}
+  const flowSubmit = async (editor, prompt, cfg) => {
+    await tTypeInto(editor, prompt);
+    const { diagBtns, metaOf } = findSendButtonNear(editor);
+    const expected = cfg?.inputs?.length ?? 0;
+    if (expected) await waitForFlowReferenceSubmit(editor, cfg);
+    const readButton = ed => flowComposerScope(ed)?.querySelector('button.generate-icon-button, button.submit-label-button, button[type="submit"]') ||
+      flowComposerButtons(ed).find(el => /^(arrow_forward|开始生成|生成|generate|create)$/i.test(el.getAttribute('aria-label') || normText(el))) || null;
+    const verified = await verifyWebSubmission(flowPickEditor, prompt, readButton,
+      cfg?.modelLabel ? () => verifyFlowConfig(cfg, flowPickEditor()) : null, ed => {
+        if (!cfg) return true;
+        const scope = flowComposerScope(ed);
+        if (!scope || flowReferencesBusy(scope)) return false;
+        if (ed.closest('flow-base-prompt-box, flow-prompt-box')) {
+          if (cfg.kind === 'image') return flowImageChipsReady(scope, expected);
+          const chips = scope.querySelectorAll('flow-ingredient-chip');
+          if (chips.length > 0) return chips.length >= expected;
+        }
+        const media = flowAttachments(ed).filter(el => el.tagName === 'IMG' || el.tagName === 'VIDEO' || el.tagName === 'AUDIO');
+        return media.length >= expected && media.every(el => el.tagName !== 'IMG' || (el.complete && el.naturalWidth > 0));
+      });
+    const { send: sendBtn, warnings } = verified;
+    if (!clearAtCenter(sendBtn)) throw new Error('Flow 生成按钮被遮挡，已停止提交');
+    const perfBefore = perfLen();
+    const btn = metaOf(sendBtn) || sendBtn.tagName;
+    await tClick(sendBtn);
+    return { btn, diagBtns, perfBefore, nativeClicked: true, nativeErr: '', topHit: 'trusted', warnings };
+  };
 
-    checkLogin: async (tabId: string, profileKey: string): Promise<WebLoginProbeResult> => {
-        return probeGenericSiteLogin(FLOW_LOGIN_CONFIG, tabId, profileKey);
+  const site = {
+    prepare: async () => null,
+    findEditor: ensureFlowProjectEditor,
+    applyConfig: applyFlowConfig,
+    attachInputs: attachFlowInputs,
+    snapshot: () => ({ ...baseSnapshot(), flowFails: listFlowFailCards() }),
+    submit: flowSubmit,
+    failure: (snap) => {
+      const fresh = newFlowFailCards(snap.flowFails, listFlowFailCards());
+      if (fresh.length === 0) return null;
+      if (fresh.some((t) => FLOW_UNUSUAL_RE.test(t))) return flowUnusualResult();
+      if (fresh.some((t) => /cookie|会话|session/i.test(t))) {
+        return { status: 'needs-verify', message: 'Google Flow 提示 Cookie/会话需刷新（本次不计费），请在项目浏览器刷新页面或重新登录后重试' };
+      }
+      return { status: 'error', message: 'Google Flow 本次生成失败（不计费）：' + String(fresh[0] || '').slice(0, 80) };
     },
-
-    runImage: async (env: WebDriverTaskEnv, params: WebImageTaskParams) => {
-        const siteMeta = getWebSiteMeta("flow");
-        env.onStageChange?.("submitting");
-        await ensureFlowWorkspace(env);
-        await selectFlowModeAndModel(env, "image", params.modelId, params.references.length > 0);
-        await tryFlowAspectRatio(env.tabId, params.aspectRatio, env.signal);
-
-        const before = await snapshotPageMedia(env.tabId);
-        const knownImages = new Set(before.imageUrls);
-
-        if (params.references.length) {
-            await uploadReferenceImagesToTab(env.tabId, FLOW_FILE_INPUT_SELECTORS, params.references, {
-                signal: env.signal,
-            });
-            const afterUpload = await snapshotPageMedia(env.tabId);
-            afterUpload.imageUrls.forEach((u) => knownImages.add(u));
+    collect: async (cfg, snap, ctx) => {
+      const notSubmitted = checkSubmitted(cfg, ctx);
+      if (notSubmitted) return notSubmitted;
+      if (cfg.kind === 'video') {
+        const targets = collectStableVideos(cfg, snap, ctx);
+        if (!targets) return null;
+        const assets = [];
+        for (const target of targets) {
+          if (cfg.size === '1080p' || cfg.size === '4K' || cfg.size === '270p-gif') {
+            const dl = await triggerFlowDownload(target, cfg.size, cfg.size === '270p-gif' ? 'image/gif' : 'video/mp4');
+            if (dl) { assets.push(dl); continue; }
+          }
+          const u = videoUrlOf(target);
+          const media = await toDataUrl(u);
+          assets.push({ url: u, dataUrl: media?.dataUrl || '', mime: media?.mime || 'video/mp4' });
         }
-
-        const filled = await focusAndFillInput(env.tabId, FLOW_INPUT_SELECTORS, params.prompt, env.signal);
-        if (!filled) {
-            throw new WebChannelError("SITE_ERROR", "未在 Google Flow 页面找到提示词输入框，请打开内置浏览器进入项目页后重试", "flow");
+        return { status: 'ok', assets };
+      }
+      const picked = collectStableImages(cfg, snap, ctx);
+      if (!picked) return null;
+      const assets = [];
+      const needsUpscale = cfg.resolution === '2K' || cfg.resolution === '4K';
+      const galleryImgs = listFlowGalleryImages();
+      const projectUrl = /[/]project[/]/i.test(location.pathname || '') ? location.href : undefined;
+      const upgradeFlowFifeUrl = u => {
+        if (!/googleusercontent[.]com/i.test(String(u || ''))) return u;
+        const eq = u.lastIndexOf('=');
+        const slash = u.lastIndexOf('/');
+        return (eq > slash ? u.slice(0, eq) : u) + '=s0';
+      };
+      const measureDataUrl = dataUrl => new Promise(resolve => {
+        if (!dataUrl) { resolve(null); return; }
+        const probe = new Image();
+        probe.onload = () => resolve({ w: probe.naturalWidth || 0, h: probe.naturalHeight || 0 });
+        probe.onerror = () => resolve(null);
+        probe.src = dataUrl;
+      });
+      const pushFallback1K = async (img, cardUrl, flowMeta) => {
+        const directUrl = upgradeFlowFifeUrl(cardUrl);
+        let media = directUrl !== cardUrl ? await toDataUrl(directUrl, null) : null;
+        let dims = media?.dataUrl ? await measureDataUrl(media.dataUrl) : null;
+        if (!media?.dataUrl || !dims || Math.max(dims.w, dims.h) < 768) {
+          if (Math.max(img.naturalWidth, img.naturalHeight) >= 768) {
+            media = await toDataUrl(cardUrl, img);
+            dims = media?.dataUrl ? await measureDataUrl(media.dataUrl) : { w: img.naturalWidth || 0, h: img.naturalHeight || 0 };
+          }
         }
-        await submitComposerPrompt(env.tabId, FLOW_SEND_SELECTORS, env.signal, ["generate", "create", "生成"]);
-
-        env.onStageChange?.("generating");
-        const startedAt = Date.now();
-        const timeoutMs = 4 * 60 * 1000;
-
-        while (Date.now() - startedAt < timeoutMs) {
-            assertNotAborted(env.signal);
-            await sleepAbortable(1500, env.signal);
-
-            const gate = await checkVerificationGate(env.tabId);
-            if (gate.blocked) {
-                throw new WebChannelError(
-                    gate.kind === "captcha" ? "NEEDS_VERIFICATION" : "NOT_LOGGED_IN",
-                    gate.reason || "Google Flow 需要登录或人工验证",
-                    "flow",
-                );
-            }
-
-            const nowMedia = await snapshotPageMedia(env.tabId);
-            const newImages = nowMedia.imageUrls.filter((u) => !knownImages.has(u));
-            if (newImages.length > 0) {
-                // Allow Flow grid to finish rendering the newest top-left card.
-                await sleepAbortable(2000, env.signal);
-                env.onStageChange?.("fetching");
-                // Google Flow prepends newest outputs at the TOP-LEFT of the media grid (visual index 0),
-                // pushing older generations to the right. Pick strictly top-leftmost new image(s).
-                const orderedFresh = await requireDesktopBrowser("flow").evalScript<string[]>({
-                    tabId: env.tabId,
-                    script: `(() => {
-                        const known = new Set(${JSON.stringify(Array.from(knownImages))});
-                        const badPattern = /(?:avatar|favicon|emoji|sticker|spinner|loading|placeholder|badge|\\.svg(?:\\?|$)|data:image\\/svg)/i;
-                        const imgs = Array.from(document.querySelectorAll('img')).filter((img) => {
-                            if (!img.complete) return false;
-                            if ((img.naturalWidth || 0) < 300 || (img.naturalHeight || 0) < 300) return false;
-                            const r = img.getBoundingClientRect();
-                            if (r.width < 96 || r.height < 96) return false;
-                            if (window.innerWidth > 700 && r.left < 200) return false;
-                            const src = String(img.currentSrc || img.src || '');
-                            if (!src || known.has(src) || badPattern.test(src)) return false;
-                            return true;
-                        });
-                        imgs.sort((a, b) => {
-                            const ra = a.getBoundingClientRect();
-                            const rb = b.getBoundingClientRect();
-                            const rowDiff = Math.round(ra.top / 40) - Math.round(rb.top / 40);
-                            if (rowDiff !== 0) return rowDiff;
-                            return ra.left - rb.left;
-                        });
-                        return Array.from(new Set(imgs.map((img) => img.currentSrc || img.src || '').filter(Boolean)));
-                    })()`,
-                }).catch(() => []);
-                const latestMedia = await snapshotPageMedia(env.tabId);
-                const fresh = orderedFresh.length ? orderedFresh : latestMedia.imageUrls.filter((u) => !knownImages.has(u));
-                const picked = (fresh.length ? fresh : newImages).slice(0, Math.max(1, params.count));
-
-                const results: Array<{ id: string; dataUrl: string }> = [];
-                for (const url of picked) {
-                    assertNotAborted(env.signal);
-                    // Try 2K first (aborting immediately if Flow pops "高清重塑失败！"), then fall back to 1K original size!
-                    const hd2k = await tryFlowContextMenuDownload(env.tabId, url, "2k", env.signal).catch(() => null);
-                    if (hd2k?.dataBase64) {
-                        const mime = hd2k.mimeType.startsWith("image/") ? hd2k.mimeType : "image/png";
-                        results.push({ id: nanoid(), dataUrl: `data:${mime};base64,${hd2k.dataBase64}` });
-                        continue;
-                    }
-                    const hd1k = await tryFlowContextMenuDownload(env.tabId, url, "1k", env.signal).catch(() => null);
-                    if (hd1k?.dataBase64) {
-                        const mime = hd1k.mimeType.startsWith("image/") ? hd1k.mimeType : "image/png";
-                        results.push({ id: nanoid(), dataUrl: `data:${mime};base64,${hd1k.dataBase64}` });
-                        continue;
-                    }
-                    try {
-                        const dataUrl = await fetchMediaAsDataUrl(env.tabId, env.profileKey, url, siteMeta?.url);
-                        results.push({ id: nanoid(), dataUrl });
-                    } catch {
-                        // Fallback to download button interception if direct fetch fails.
-                    }
-                }
-                if (!results.length) {
-                    const dl = await tryDownloadNewestMedia(env.tabId, "image");
-                    if (dl) {
-                        const mime = dl.mimeType.startsWith("image/") ? dl.mimeType : "image/png";
-                        results.push({ id: nanoid(), dataUrl: `data:${mime};base64,${dl.dataBase64}` });
-                    }
-                }
-                if (results.length) return results;
-            }
+        if (media?.dataUrl && dims && Math.max(dims.w, dims.h) >= 768) {
+          assets.push({ url: directUrl || cardUrl, ...flowMeta, dataUrl: media.dataUrl, mime: media.mime || 'image/png', width: dims.w || img.naturalWidth || undefined, height: dims.h || img.naturalHeight || undefined });
+          return;
         }
-
-        throw new WebChannelError("TIMEOUT", "Google Flow 生图超时，请打开内置浏览器查看生成状态", "flow");
+        const dl1k = await triggerFlowDownload(img, '1K', 'image/png');
+        if (dl1k) assets.push({ ...dl1k, ...flowMeta });
+      };
+      for (const img of picked) {
+        const cardUrl = img.currentSrc || img.src || '';
+        const domIdx = galleryImgs.indexOf(img);
+        const fromEndIndex = domIdx >= 0 ? (galleryImgs.length - 1 - domIdx) : undefined;
+        const flowMeta = { ...(cardUrl ? { cardUrl } : {}), ...(projectUrl ? { projectUrl } : {}), ...(fromEndIndex !== undefined ? { fromEndIndex } : {}) };
+        if (!needsUpscale) {
+          await pushFallback1K(img, cardUrl, flowMeta);
+          continue;
+        }
+        let dl = null;
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt > 0) {
+            await flowCloseLayers(null).catch(() => {});
+            await sleep(800);
+          }
+          const rem = ctx && ctx.deadline ? ctx.deadline - Date.now() : 120000;
+          const waitBudget = attempt === 0
+            ? Math.max(12000, Math.min(55000, Math.floor(rem * 0.65)))
+            : Math.max(12000, Math.min(115000, rem - 4000));
+          try {
+            dl = await triggerFlowDownload(img, cfg.resolution, 'image/png', waitBudget);
+            if (dl) break;
+          } catch (err) {
+            if (err && err.flowUpgradeRequired) throw err;
+            dl = null;
+          }
+        }
+        if (dl) assets.push({ ...dl, ...flowMeta });
+        else await pushFallback1K(img, cardUrl, flowMeta);
+      }
+      return assets.length > 0 ? { status: 'ok', assets } : null;
     },
+    onTimeout: () => null,
+  };
+`;
 
-    runVideo: async (env: WebDriverTaskEnv, params: WebVideoTaskParams) => {
-        const siteMeta = getWebSiteMeta("flow");
-        env.onStageChange?.("submitting");
-        await ensureFlowWorkspace(env);
-        await selectFlowModeAndModel(env, "video", params.modelId, params.references.length > 0);
-        await tryFlowAspectRatio(env.tabId, params.aspectRatio, env.signal);
-
-        const before = await snapshotPageMedia(env.tabId);
-        const knownVideos = new Set(before.videoUrls);
-
-        if (params.references.length) {
-            await uploadReferenceImagesToTab(env.tabId, FLOW_FILE_INPUT_SELECTORS, params.references.slice(0, 2), {
-                signal: env.signal,
-            });
-        }
-
-        const filled = await focusAndFillInput(env.tabId, FLOW_INPUT_SELECTORS, params.prompt, env.signal);
-        if (!filled) {
-            throw new WebChannelError("SITE_ERROR", "未在 Google Flow 页面找到视频提示词输入框，请打开内置浏览器进入项目页后重试", "flow");
-        }
-        await submitComposerPrompt(env.tabId, FLOW_SEND_SELECTORS, env.signal, ["generate", "create", "生成"]);
-
-        env.onStageChange?.("generating");
-        const startedAt = Date.now();
-        const timeoutMs = 10 * 60 * 1000;
-
-        while (Date.now() - startedAt < timeoutMs) {
-            assertNotAborted(env.signal);
-            await sleepAbortable(2500, env.signal);
-
-            const gate = await checkVerificationGate(env.tabId);
-            if (gate.blocked) {
-                throw new WebChannelError(
-                    gate.kind === "captcha" ? "NEEDS_VERIFICATION" : "NOT_LOGGED_IN",
-                    gate.reason || "Google Flow 需要登录或人工验证",
-                    "flow",
-                );
-            }
-
-            const nowMedia = await snapshotPageMedia(env.tabId);
-            const newVideos = nowMedia.videoUrls.filter((u) => !knownVideos.has(u));
-            if (newVideos.length > 0) {
-                await sleepAbortable(1500, env.signal);
-                env.onStageChange?.("fetching");
-                const targetUrl = newVideos[newVideos.length - 1];
-                try {
-                    return await fetchVideoAsBlob(env.tabId, env.profileKey, targetUrl, siteMeta?.url);
-                } catch {
-                    const dl = await tryDownloadNewestMedia(env.tabId, "video");
-                    if (dl) {
-                        const mimeType = dl.mimeType.startsWith("video/") ? dl.mimeType : "video/mp4";
-                        return { blob: base64ToBlob(dl.dataBase64, mimeType), mimeType };
-                    }
-                }
-            }
-        }
-
-        throw new WebChannelError("TIMEOUT", "Google Flow 视频生成超时，请打开内置浏览器查看进度", "flow");
-    },
+export const FLOW_SCRIPT_DRIVER: WebSiteScriptDriver = {
+    id: "flow",
+    strictTrusted: true,
+    probe: FLOW_PROBE,
+    runtime: FLOW_RUNTIME,
 };

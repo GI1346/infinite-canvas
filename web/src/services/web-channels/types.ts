@@ -3,8 +3,17 @@ import type { ReferenceImage } from "@/types/image";
 
 export type WebSiteId = "flow" | "doubao" | "deepseek" | "grok" | "chatgpt" | "gemini" | "yuanbao";
 export type WebModelCapability = "image" | "video" | "text";
-export type WebLoginStatus = "logged-in" | "logged-out" | "needs-verify" | "unknown";
+export type WebChannelCapability = WebModelCapability;
+export type WebLoginStatus = "logged-in" | "logged-out" | "needs-verify" | "quota" | "unknown";
 export type SearchEngineId = "bing" | "google" | "baidu";
+
+export type WebChannelOption = {
+    value: string;
+    label: string;
+    hint?: string;
+    requiresUpgrade?: boolean;
+    upgradeBadge?: string;
+};
 
 export type CustomBrowserBookmark = {
     id: string;
@@ -73,7 +82,7 @@ export type BlinkflowBrowserApi = {
     navigate: (payload: { tabId: string; url: string }) => Promise<WebBrowserTabSnapshot>;
     control: (payload: {
         tabId: string;
-        action: "back" | "forward" | "reload" | "stop" | "zoom" | "focus" | "oauth-popup";
+        action: "back" | "forward" | "reload" | "reload-hard" | "stop" | "zoom" | "focus" | "oauth-popup";
         zoomFactor?: number;
         url?: string;
     }) => Promise<WebBrowserTabSnapshot>;
@@ -81,7 +90,7 @@ export type BlinkflowBrowserApi = {
     evalScript: <T = unknown>(payload: { tabId: string; script: string }) => Promise<T>;
     cdpInput: (payload: {
         tabId: string;
-        action: "click" | "type" | "key" | "set-files";
+        action: "move" | "click" | "type" | "key" | "clear" | "set-files" | "choose-files" | "drop-files";
         x?: number;
         y?: number;
         text?: string;
@@ -89,7 +98,9 @@ export type BlinkflowBrowserApi = {
         code?: string;
         keyCode?: number;
         modifiers?: number;
+        commands?: string[];
         selector?: string;
+        targetExpr?: string;
         files?: string[];
     }) => Promise<{ ok: boolean; count?: number }>;
     writeTempFiles: (payload: {
@@ -146,6 +157,7 @@ export type WebLoginProbeResult = {
     status: WebLoginStatus;
     accountHint?: string;
     detail?: string;
+    isMember?: boolean;
 };
 
 export type WebDriverTaskEnv = {
@@ -163,13 +175,22 @@ export type WebImageTaskParams = {
     references: ReferenceImage[];
     aspectRatio?: string;
     resolution?: string;
+    imageFormat?: string;
     count: number;
+    quality?: string;
+    background?: string;
+    forceNewWebSession?: boolean;
 };
 
 export type WebTextTaskParams = {
     modelId: string;
     prompt: string;
+    system?: string;
     references: ReferenceImage[];
+    deepThinking?: boolean;
+    smartSearch?: boolean;
+    answerMode?: string;
+    forceNewWebSession?: boolean;
     onDelta: (text: string) => void;
 };
 
@@ -181,6 +202,10 @@ export type WebVideoTaskParams = {
     resolution?: string;
     seconds?: number;
     videoMode?: string;
+    count?: number;
+    quality?: string;
+    background?: string;
+    forceNewWebSession?: boolean;
 };
 
 export type WebSiteDriver = {

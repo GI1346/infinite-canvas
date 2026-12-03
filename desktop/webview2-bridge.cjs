@@ -392,10 +392,12 @@ function createWebView2BrowserManager({
     return await rpc('navAction', { tabId, action });
   });
 
-  ipcMain.handle('browser:set-task-active', async (event) => {
+  ipcMain.handle('browser:set-task-active', async (event, payload) => {
     trusted(event);
-    // WebView2 keep-alive tabs never auto-suspend unless TrySuspendAsync is explicitly called.
-    return { ok: true, activeTasks: 1 };
+    const tabId = String(payload?.tabId || '');
+    const active = Boolean(payload?.active);
+    if (!child || !tabId) return { ok: true, activeTasks: active ? 1 : 0 };
+    return await rpc('setTaskActive', { tabId, active }, 15000).catch(() => ({ ok: true, activeTasks: 0 }));
   });
 
   ipcMain.handle('browser:eval', async (event, payload) => {
@@ -407,7 +409,7 @@ function createWebView2BrowserManager({
 
   ipcMain.handle('browser:cdp-input', async (event, payload) => {
     trusted(event);
-    return await rpc('cdpInput', payload || {}, 30000);
+    return await rpc('cdpInput', payload || {}, 75000);
   });
 
   ipcMain.handle('browser:write-temp-files', async (event, payload) => {
@@ -533,8 +535,10 @@ function createWebView2BrowserManager({
     const domains = Array.isArray(payload?.domains) ? payload.domains.map(String).filter(Boolean) : [];
     const authCookieNames = Array.isArray(payload?.authCookieNames) ? payload.authCookieNames.map((n) => String(n).toLowerCase()) : [];
     // Fast-path: if host isn't spawned yet AND no WebView2 profile folder exists on disk, return empty without spawning.
-    const profileDir = path.join(webBrowserRoot, `wv2-${safeProfile}`, 'EBWebView');
-    if (!child && !fs.existsSync(profileDir)) {
+    const storageProfile = safeProfile === 'default' || safeProfile.endsWith('-default') ? 'default' : safeProfile;
+    const profileDir = path.join(webBrowserRoot, `wv2-${storageProfile}`, 'EBWebView');
+    const legacyDir = path.join(webBrowserRoot, `wv2-${safeProfile}`, 'EBWebView');
+    if (!child && !fs.existsSync(profileDir) && !fs.existsSync(legacyDir)) {
       return { cookieCount: 0, hasAuthCookie: false };
     }
     return await rpc('checkCookies', { profileKey: safeProfile, domains, authCookieNames }, 20000);

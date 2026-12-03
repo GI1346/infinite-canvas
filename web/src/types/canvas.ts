@@ -320,7 +320,16 @@ export type DirectorStageState = {
     snapshots: DirectorSnapshot[];
 };
 
+export type NodeGenerationVersion = Pick<CanvasNodeMetadata, "storageKey" | "naturalWidth" | "naturalHeight" | "bytes" | "mimeType" | "durationMs" | "generationDurationMs" | "prompt" | "model" | "cropContext"> & {
+    id: string;
+    content: string;
+    createdAt: number;
+    paramsSnapshot: Pick<CanvasNodeMetadata, "size" | "imageAspectRatio" | "imageResolution" | "imageFormat" | "quality" | "seconds" | "vquality" | "videoMode" | "generateAudio" | "watermark" | "background" | "audioVoice" | "audioFormat" | "audioSpeed" | "audioInstructions">;
+};
+
 export type CanvasNodeMetadata = {
+    generationHistory?: NodeGenerationVersion[];
+    activeHistoryIndex?: number;
     directorData?: DirectorStageState;
     workflowAssetUrls?: Record<string, string>;
     characterRecipe?: CharacterRecipe;
@@ -361,6 +370,7 @@ export type CanvasNodeMetadata = {
     size?: string;
     imageResolution?: string;
     imageAspectRatio?: string;
+    imageFormat?: string;
     imageCompressionEnabled?: boolean;
     imageCompressionResolution?: "1k" | "2k" | "4k";
     imageCompressionMaxMb?: number;
@@ -375,6 +385,10 @@ export type CanvasNodeMetadata = {
     generateAudio?: string;
     watermark?: string;
     videoMode?: string;
+    deepThinking?: boolean;
+    smartSearch?: boolean;
+    answerMode?: string;
+    forceNewWebSession?: boolean;
     audioVoice?: string;
     audioFormat?: string;
     audioSpeed?: string;

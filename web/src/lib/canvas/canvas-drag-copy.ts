@@ -31,6 +31,12 @@ export function cloneDragSelection(nodes: CanvasNodeData[], connections: CanvasC
             metadata.tableInputChannels?.forEach((channel) => { if (channel.mediaNodeIds) channel.mediaNodeIds = channel.mediaNodeIds.map(remapMedia); });
             if (metadata.status === "loading") { metadata.status = "idle"; delete metadata.errorDetails; }
             delete metadata.videoTaskId; delete metadata.videoTaskProvider; delete metadata.tableBatchRun;
+            delete metadata.generationOriginId; delete metadata.generationSlot;
+            if (metadata.generationHistory) {
+                delete metadata.generationHistory; delete metadata.activeHistoryIndex;
+                if (metadata.images?.length) metadata.images = metadata.images.filter((image) => image.id === metadata.primaryImageId);
+                if (metadata.texts?.length) metadata.texts = metadata.texts.filter((text) => text.id === metadata.primaryTextId);
+            }
             for (const item of [...(metadata.images || []), ...(metadata.texts || [])]) if (item.status === "loading") { item.status = "error"; item.errorDetails = "复制副本未继承正在执行的任务"; }
         }
         return { ...node, id: idMap.get(node.id)!, position: { ...node.position }, metadata };

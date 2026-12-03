@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 
 import { imageQualityForModel, imageQualityOptions } from "@/lib/image-quality";
 import { computeMediaSize, mediaScaleOptions } from "@/lib/media-size";
+import { getWebModelMeta, isWebChannelModel, type WebModelMeta } from "@/services/web-channels/catalog";
 import { ModelPicker } from "@/components/model-picker";
 import type { AiConfig } from "@/stores/use-config-store";
 import { Check, ChevronDown, Eye, ImagePlus, RotateCcw, X } from "lucide-react";
@@ -107,15 +108,30 @@ type Props = {
     onClose: () => void;
     onPreviewFilter: (nodeId: string, filter: string | null) => void;
     onBakeImage: (nodeId: string, dataUrl: string, title: string) => void;
-    onRunAiEdit: (args: { node: CanvasNodeData; title: string; prompt: string; model: string; size: string; quality: string }) => void;
+    onRunAiEdit: (args: { node: CanvasNodeData; title: string; prompt: string; model: string; size: string; quality: string; imageAspectRatio?: string; imageResolution?: string }) => void;
 };
 
 /** 即梦同款的三个图片编辑面板：图片调色（本地实时）/ 人像质感 / 表情调节（走图生图）。 */
 export function CanvasImageEditPanel({ node, mode, theme, config, screen, running, onClose, onPreviewFilter, onBakeImage, onRunAiEdit }: Props) {
-    const [model, setModel] = useState(config.model);
-    const [resolution, setResolution] = useState("2k");
+    const [model, setModel] = useState(config.imageModel || config.model);
+    const initialWebMeta = getWebModelMeta(config.imageModel || config.model);
+    const [resolution, setResolution] = useState(
+        initialWebMeta?.resolutions?.length ? (initialWebMeta.defaultResolution || initialWebMeta.resolutions[0].value) : initialWebMeta ? "auto" : "2k",
+    );
     const [quality, setQuality] = useState(imageQualityForModel(model, config.quality));
-    const qualityOptions = imageQualityOptions(model);
+    const webMeta = getWebModelMeta(model);
+    const qualityOptions = webMeta ? [] : imageQualityOptions(model);
+    const handleModelChange = (nextModel: string) => {
+        setModel(nextModel);
+        const nextMeta = getWebModelMeta(nextModel);
+        if (nextMeta) {
+            setResolution(nextMeta.resolutions?.length ? (nextMeta.defaultResolution || nextMeta.resolutions[0].value) : "auto");
+            setQuality(nextMeta.thinkingLevels?.length ? (nextMeta.defaultThinkingLevel || "high") : "auto");
+        } else {
+            setResolution((prev) => (mediaScaleOptions.includes(prev.toLowerCase() as (typeof mediaScaleOptions)[number]) && prev !== "auto" ? prev.toLowerCase() : "2k"));
+            setQuality(imageQualityForModel(nextModel, config.quality));
+        }
+    };
     const [tab, setTab] = useState<"adjust" | "filter" | "match" | "lut">("adjust");
     const [adjust, setAdjust] = useState<ColorAdjustments>(ZERO_ADJUSTMENTS);
     const [presetCss, setPresetCss] = useState("");
@@ -213,13 +229,35 @@ export function CanvasImageEditPanel({ node, mode, theme, config, screen, runnin
     const runPortrait = () => {
         const preset = PORTRAIT_PRESETS.find((item) => item.name === portraitPreset) || PORTRAIT_PRESETS[0];
         const prompt = `对这张人像照片进行「${preset.name}」人像质感处理：${preset.desc}。保持人物的身份、五官结构、发型、服装、姿势、背景与画面内容完全不变，仅优化皮肤质感与整体光影。${portraitStrength === "增强" ? "处理力度明显增强。" : "处理效果自然克制。"}`;
-        onRunAiEdit({ node, title: `${node.title || "人像"} · ${portraitPreset}`, prompt, model, size: computeMediaSize(resolution, outputRatio), quality });
+        const resolvedRatio = webMeta?.ratios?.length ? (webMeta.ratios.includes(outputRatio) ? outputRatio : webMeta.defaultRatio ?? "auto") : outputRatio;
+        const resolvedRes = webMeta ? (webMeta.resolutions?.length ? resolution : undefined) : resolution;
+        onRunAiEdit({
+            node,
+            title: `${node.title || "人像"} · ${portraitPreset}`,
+            prompt,
+            model,
+            size: webMeta && !webMeta.resolutions?.length ? "auto" : computeMediaSize((resolvedRes || "1k").toLowerCase(), resolvedRatio),
+            quality,
+            imageAspectRatio: resolvedRatio,
+            imageResolution: resolvedRes,
+        });
     };
 
     const runExpression = () => {
         const target = EXPRESSIONS.find((item) => item.label === expression) || EXPRESSIONS[0];
         const prompt = `将画面中人物的表情调整为「${target.label}」（${target.prompt}），情绪强度 ${level}/5（1 为轻微，5 为强烈）。保持人物的身份、五官结构、发型、服装、姿势、背景与画面内容完全不变，仅改变面部表情。`;
-        onRunAiEdit({ node, title: `${node.title || "人像"} · ${target.label}`, prompt, model, size: computeMediaSize(resolution, outputRatio), quality });
+        const resolvedRatio = webMeta?.ratios?.length ? (webMeta.ratios.includes(outputRatio) ? outputRatio : webMeta.defaultRatio ?? "auto") : outputRatio;
+        const resolvedRes = webMeta ? (webMeta.resolutions?.length ? resolution : undefined) : resolution;
+        onRunAiEdit({
+            node,
+            title: `${node.title || "人像"} · ${target.label}`,
+            prompt,
+            model,
+            size: webMeta && !webMeta.resolutions?.length ? "auto" : computeMediaSize((resolvedRes || "1k").toLowerCase(), resolvedRatio),
+            quality,
+            imageAspectRatio: resolvedRatio,
+            imageResolution: resolvedRes,
+        });
     };
 
     const width = mode === "color" ? 300 : mode === "portrait" ? 540 : 452;
@@ -375,7 +413,7 @@ export function CanvasImageEditPanel({ node, mode, theme, config, screen, runnin
                             })}
                         </div>
                     </div>
-                    <PanelFooter theme={theme} config={config} model={model} onModel={setModel} resolution={resolution} onResolution={setResolution} quality={quality} onQuality={setQuality} qualityOptions={qualityOptions} running={running} label="生成" onRun={runPortrait} />
+                    <PanelFooter theme={theme} config={config} model={model} webMeta={webMeta} onModel={handleModelChange} resolution={resolution} onResolution={setResolution} quality={quality} onQuality={setQuality} qualityOptions={qualityOptions} running={running} label="生成" onRun={runPortrait} />
                 </>
             ) : null}
 
@@ -421,7 +459,7 @@ export function CanvasImageEditPanel({ node, mode, theme, config, screen, runnin
                             </div>
                         </div>
                     </div>
-                    <PanelFooter theme={theme} config={config} model={model} onModel={setModel} resolution={resolution} onResolution={setResolution} quality={quality} onQuality={setQuality} qualityOptions={qualityOptions} running={running} label="生成" onRun={runExpression} />
+                    <PanelFooter theme={theme} config={config} model={model} webMeta={webMeta} onModel={handleModelChange} resolution={resolution} onResolution={setResolution} quality={quality} onQuality={setQuality} qualityOptions={qualityOptions} running={running} label="生成" onRun={runExpression} />
                 </>
             ) : null}
         </div>
@@ -458,27 +496,34 @@ function AdjustValueInput({ label, value, theme, onChange }: { label: string; va
     );
 }
 
-function PanelFooter({ theme, config, model, onModel, resolution, onResolution, quality, onQuality, qualityOptions, running, label, onRun }: { theme: CanvasTheme; config: AiConfig; model: string; onModel: (v: string) => void; resolution: string; onResolution: (v: string) => void; quality: string; onQuality: (v: string) => void; qualityOptions: string[]; running: boolean; label: string; onRun: () => void }) {
+function PanelFooter({ theme, config, model, webMeta, onModel, resolution, onResolution, quality, onQuality, qualityOptions, running, label, onRun }: { theme: CanvasTheme; config: AiConfig; model: string; webMeta?: WebModelMeta; onModel: (v: string) => void; resolution: string; onResolution: (v: string) => void; quality: string; onQuality: (v: string) => void; qualityOptions: string[]; running: boolean; label: string; onRun: () => void }) {
     const isLight = theme === canvasThemes.light;
     const selectClass = "h-8 appearance-none rounded-full px-2 pr-5 text-[12px] outline-none";
     const selectStyle = { background: isLight ? "#f4f4f4" : "#2a2a2a", color: theme.node.muted };
     const chevron = <ChevronDown size={12} className="pointer-events-none absolute right-1.5 top-1/2 -translate-y-1/2" style={{ color: theme.node.faint }} />;
+    const isWeb = isWebChannelModel(model) && Boolean(webMeta);
+    const webResOptions = webMeta?.resolutions ?? [];
+    const webThinkOptions = webMeta?.thinkingLevels ?? [];
     return (
         <div className="mt-3 flex items-center gap-2">
             <div className="w-[150px] shrink-0"><ModelPicker className="!h-8 !gap-1 !rounded-full !px-2.5 !text-[12px]" config={config} value={model} onChange={(next) => onModel(next)} capability="image" groupByChannel="list" fullWidth /></div>
             <span className="min-w-4 flex-1" />
-            <span className="relative shrink-0">
-                <select aria-label="输出分辨率" value={resolution} className={selectClass} style={selectStyle} onChange={(event) => onResolution(event.target.value)}>
-                    {mediaScaleOptions.filter((item) => item !== "auto").map((item) => <option key={item} value={item}>{item.toUpperCase()}</option>)}
-                </select>
-                {chevron}
-            </span>
-            <span className="relative max-w-24 shrink-0">
-                <select aria-label="生成质量" value={quality} className={selectClass} style={selectStyle} onChange={(event) => onQuality(event.target.value)}>
-                    {(qualityOptions.length ? qualityOptions : ["auto"]).map((item) => <option key={item} value={item}>{item}</option>)}
-                </select>
-                {chevron}
-            </span>
+            {!isWeb || webResOptions.length > 0 ? (
+                <span className="relative shrink-0">
+                    <select aria-label="输出分辨率" value={resolution} className={selectClass} style={selectStyle} onChange={(event) => onResolution(event.target.value)}>
+                        {(isWeb ? webResOptions.map((r) => ({ value: r.value, label: r.label })) : mediaScaleOptions.filter((item) => item !== "auto").map((item) => ({ value: item, label: item.toUpperCase() }))).map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                    </select>
+                    {chevron}
+                </span>
+            ) : null}
+            {!isWeb || webThinkOptions.length > 0 ? (
+                <span className="relative max-w-24 shrink-0">
+                    <select aria-label={isWeb ? "思考等级" : "生成质量"} value={quality} className={selectClass} style={selectStyle} onChange={(event) => onQuality(event.target.value)}>
+                        {(isWeb ? webThinkOptions.map((item) => ({ value: item.value, label: item.label })) : (qualityOptions.length ? qualityOptions : ["auto"]).map((item) => ({ value: item, label: item }))).map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
+                    </select>
+                    {chevron}
+                </span>
+            ) : null}
             <button type="button" className="h-8 shrink-0 rounded-full px-4 text-[13px] font-medium transition hover:opacity-90 disabled:opacity-50" style={{ background: theme.node.text, color: theme.node.panel }} disabled={running} onClick={onRun}>
                 {running ? "生成中…" : label}
             </button>

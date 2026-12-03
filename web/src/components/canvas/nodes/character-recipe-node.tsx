@@ -2,6 +2,9 @@ import { useEffect, useRef, useState, type DragEvent } from "react";
 import { ArrowLeftRight, Check, Sparkles, Dice5, Grid2X2, ImagePlus, Link2, Play, Plus, Shirt, Square, Upload, UserRound, PersonStanding, X, Drama } from "lucide-react";
 import { nanoid } from "nanoid";
 
+import { AspectRatioPicker } from "@/components/canvas/canvas-aspect-ratio-picker";
+import { buildScaleGridItems } from "@/components/canvas/canvas-option-grid-picker";
+import { CanvasUnifiedParamsPopover, UnifiedSegmentedRow } from "@/components/canvas/canvas-unified-params-popover";
 import { ModelPicker } from "@/components/model-picker";
 import { LiveGenerationTimer } from "@/components/image-generation-pending";
 import { finishImageGenerationTiming, startImageGenerationTiming } from "@/lib/generation-timer";
@@ -13,6 +16,13 @@ import { markNodeCreated } from "@/lib/canvas/canvas-node-creation";
 import { makeRecipeCollage, readRecipeImage, recipeLinkedNodes, recipeReferences, type RecipeReference } from "@/lib/canvas/canvas-character-recipe";
 import { readFileAsDataUrl } from "@/lib/image-utils";
 import { computeMediaSize, inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import {
+    WebChannelUnifiedImageControls,
+    buildWebImageMetadataPatch,
+    defaultWebNodeMetadataPatch,
+} from "@/components/canvas/web-channel-param-controls";
+import { webRunConfig } from "@/services/web-channels/run-config";
 import { resolveImageUrl, uploadImage } from "@/services/image-storage";
 import { buildCharacterRecipePrompt, loadPoseGalleryData, loadPoseGallerySlot, randomizeSlotItem, recipeSlotLabels, recipeSlots, type CharacterRecipe, type RecipeSelection, type RecipeSlot } from "@/services/api/pose-gallery";
 import { stopCanvasImageTask, useCanvasStore } from "@/stores/canvas/use-canvas-store";
@@ -49,11 +59,28 @@ export function CharacterRecipeNode({ ctx }: { ctx: CanvasNodeContext }) {
     const { node, theme } = ctx, config = useEffectiveConfig();
     const recipe = node.metadata?.characterRecipe || {};
     const model = node.metadata?.model || ctx.ai.defaultModel("image");
+    const webMeta = getWebModelMeta(model);
+    const resolvedWeb = webMeta
+        ? webRunConfig(webMeta, {
+              ratio: node.metadata?.imageAspectRatio,
+              resolution: node.metadata?.imageResolution,
+              quality: node.metadata?.quality,
+              background: node.metadata?.background,
+          })
+        : null;
     const defaultRatio = inferMediaRatio(config.size);
     const defaultResolution = inferMediaScale(config.size, config.imageResolution);
-    const ratio = node.metadata?.imageAspectRatio || (outputRatios.some(({ value }) => value === defaultRatio) ? defaultRatio : "1:1");
-    const resolution = node.metadata?.imageResolution || (defaultResolution === "auto" ? "1k" : defaultResolution);
-    const outputSize = computeMediaSize(resolution, ratio);
+    const ratio = webMeta
+        ? (resolvedWeb?.ratio ?? "auto")
+        : node.metadata?.imageAspectRatio || (outputRatios.some(({ value }) => value === defaultRatio) ? defaultRatio : "1:1");
+    const resolution = webMeta
+        ? (resolvedWeb?.resolution ?? "auto")
+        : node.metadata?.imageResolution || (defaultResolution === "auto" ? "1k" : defaultResolution);
+    const outputSize = webMeta
+        ? ratio === "auto" || !webMeta.ratios?.length
+            ? "auto"
+            : computeMediaSize(/^(1k|2k|4k)$/i.test(resolution) ? resolution.toLowerCase() : "1k", ratio)
+        : computeMediaSize(resolution, ratio);
     const setOutputSize = (imageAspectRatio: string, imageResolution: string) => ctx.updateMetadata({ imageAspectRatio, imageResolution, size: computeMediaSize(imageResolution, imageAspectRatio) });
     const live = useRef(ctx);
     live.current = ctx;
@@ -188,7 +215,20 @@ export function CharacterRecipeNode({ ctx }: { ctx: CanvasNodeContext }) {
             signal.throwIfAborted();
             if (!ownsCanvasImageTask(task)) return;
             setStage(1);
-            const result = await ctx.ai.generateImage(prompt, { model, references: inputImages, size: outputSize, resolution, count: getGenerationCount(config.canvasImageCount || config.count), waitForCompletion: true, signal, onModelResult: () => setStage(2) });
+            const result = await ctx.ai.generateImage(prompt, {
+                model,
+                references: inputImages,
+                size: outputSize,
+                ratio: webMeta ? ratio : undefined,
+                resolution: webMeta ? (webMeta.resolutions?.length ? resolution : undefined) : resolution,
+                quality: webMeta ? (resolvedWeb?.thinkingLevel ?? resolvedWeb?.quality) : undefined,
+                background: webMeta ? resolvedWeb?.background : undefined,
+                forceNewWebSession: webMeta ? node.metadata?.forceNewWebSession : undefined,
+                count: webMeta?.siteId === "yuanbao" ? 1 : getGenerationCount(config.canvasImageCount || config.count),
+                waitForCompletion: true,
+                signal,
+                onModelResult: () => setStage(2),
+            });
             if (!result.images.length) throw new Error("模型没有返回图片。");
             const stored = await Promise.all(result.images.map(async (url) => {
                 const image = await uploadImage(url, { signal });
@@ -287,13 +327,56 @@ export function CharacterRecipeNode({ ctx }: { ctx: CanvasNodeContext }) {
         </div>
         <div className="mt-2 shrink-0 border-t pt-2" data-node-no-drag onMouseDown={stop} style={{ borderColor: theme.node.stroke }}>
             <div className="flex min-w-0 items-center gap-2">
-                <div className="min-w-0 flex-1"><ModelPicker className="!h-9 !gap-2 !rounded-xl !px-2.5 !text-xs" config={config} value={model} capability="image" groupByChannel="list" menuZoom={NODE_PANEL_WIDTH / NODE_PANEL_CONTENT_WIDTH} fullWidth disabled={running} ariaLabel="角色合成模型" onMissingConfig={() => useConfigStore.getState().openConfigDialog(true)} onChange={(value) => ctx.updateMetadata({ model: value })} /></div>
+                <div className="min-w-0 flex-1"><ModelPicker className="!h-9 !gap-2 !rounded-xl !px-2.5 !text-xs" config={config} value={model} capability="image" groupByChannel="list" menuZoom={NODE_PANEL_WIDTH / NODE_PANEL_CONTENT_WIDTH} fullWidth disabled={running} ariaLabel="角色合成模型" onMissingConfig={() => useConfigStore.getState().openConfigDialog(true)} onChange={(value) => ctx.updateMetadata(isWebChannelModel(value) ? defaultWebNodeMetadataPatch(value) : { model: value })} /></div>
                 <button type="button" disabled={!running && (preparing || !references.length)} className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-xl px-3.5 text-xs font-semibold shadow-sm transition hover:opacity-90 focus-visible:outline focus-visible:outline-2 disabled:opacity-40" style={{ backgroundImage: `linear-gradient(135deg, ${theme.accent.base}, color-mix(in srgb, ${theme.accent.base} 78%, ${theme.node.text}))`, color: theme.node.panel }} onClick={() => runningTask ? stopCanvasImageTask(runningTask) : void run()}>{running ? <Square size={13} /> : <Play size={13} />}{running ? "停止合成" : "立即合成"}</button>
             </div>
             <div className="mt-1.5 flex items-center gap-1.5 text-[10px]" style={{ color: theme.node.muted }}>
-                <label className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1" style={inset}>画面比例<select aria-label="角色合成画面比例" className="bg-transparent font-medium outline-none focus-visible:outline" style={{ color: theme.node.text }} value={ratio} disabled={running} onChange={(event) => setOutputSize(event.target.value, resolution)}>{outputRatios.map(({ value }) => <option style={{ background: theme.node.panel }} key={value}>{value}</option>)}</select></label>
-                <label className="inline-flex min-w-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1" style={inset}>分辨率<select aria-label="角色合成分辨率" className="bg-transparent font-medium outline-none focus-visible:outline" style={{ color: theme.node.text }} value={resolution} disabled={running} onChange={(event) => setOutputSize(ratio, event.target.value)}>{outputResolutions.map((value) => <option style={{ background: theme.node.panel }} key={value} value={value}>{value.toUpperCase()}</option>)}</select></label>
-                <span className="ml-auto truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={accent} title="请求尺寸，实际出图取决于所选模型">{outputSize.replace("x", " × ")}</span>
+                {webMeta?.capability === "image" ? (
+                    <WebChannelUnifiedImageControls
+                        meta={{ ...webMeta, counts: undefined }}
+                        ratio={node.metadata?.imageAspectRatio}
+                        resolution={node.metadata?.imageResolution}
+                        quality={node.metadata?.quality}
+                        background={node.metadata?.background}
+                        count={webMeta.siteId === "yuanbao" ? 4 : 1}
+                        forceNewWebSession={node.metadata?.forceNewWebSession}
+                        disabled={running}
+                        compact
+                        fixedZoom={NODE_PANEL_WIDTH / NODE_PANEL_CONTENT_WIDTH}
+                        onChange={(next) => ctx.updateMetadata(buildWebImageMetadataPatch(next, node.metadata?.imageAspectRatio ?? "auto", node.metadata?.imageResolution ?? "1k"))}
+                    />
+                ) : (
+                    <CanvasUnifiedParamsPopover
+                        ariaLabel="角色合成参数"
+                        summary={`${ratio} · ${resolution.toUpperCase()}`}
+                        disabled={running}
+                        compact
+                        fixedZoom={NODE_PANEL_WIDTH / NODE_PANEL_CONTENT_WIDTH}
+                        menuWidth={352}
+                    >
+                        {() => (
+                            <>
+                                <AspectRatioPicker
+                                    theme={theme}
+                                    options={outputRatios}
+                                    value={ratio}
+                                    onChange={(nextRatio) => setOutputSize(nextRatio, resolution)}
+                                    title="画幅比例"
+                                    columns={5}
+                                />
+                                <UnifiedSegmentedRow
+                                    theme={theme}
+                                    title="清晰度"
+                                    options={buildScaleGridItems(outputResolutions)}
+                                    value={resolution}
+                                    disabled={running}
+                                    onChange={(nextResolution) => setOutputSize(ratio, nextResolution)}
+                                />
+                            </>
+                        )}
+                    </CanvasUnifiedParamsPopover>
+                )}
+                <span className="ml-auto truncate rounded-md px-1.5 py-0.5 font-mono text-[10px] font-semibold tabular-nums" style={accent} title="请求尺寸，实际出图取决于所选模型">{outputSize === "auto" ? "网页端默认" : outputSize.replace("x", " × ")}</span>
             </div>
             {(error || preparing || node.metadata?.errorDetails) && <p className="mt-1 truncate text-[10px]" role={error ? "alert" : "status"} title={error || node.metadata?.errorDetails}>{error || (preparing ? "正在准备参考图…" : node.metadata?.errorDetails)}</p>}
         </div>

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { App, Button, Switch, Tooltip } from "antd";
-import { BookmarkPlus, ExternalLink, Globe, LoaderCircle, RefreshCw, Search, Trash2 } from "lucide-react";
+import { BookmarkPlus, ExternalLink, Globe, LoaderCircle, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import {
@@ -16,7 +16,12 @@ import {
 } from "@/services/web-channels/catalog";
 import type { WebSiteId } from "@/services/web-channels/types";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { getActiveAccount, useWebChannelStore } from "@/stores/use-web-channel-store";
+import {
+    getActiveAccount,
+    isWebSiteLoggedIn,
+    useWebChannelStore,
+    WEB_ACCOUNT_STATUS_LABEL,
+} from "@/stores/use-web-channel-store";
 
 export default function WebChannelsPage() {
     const { message } = App.useApp();
@@ -30,6 +35,9 @@ export default function WebChannelsPage() {
     const customBookmarks = useWebChannelStore((state) => state.customBookmarks);
     const setSiteEnabled = useWebChannelStore((state) => state.setSiteEnabled);
     const setSiteAutoNewChat = useWebChannelStore((state) => state.setSiteAutoNewChat);
+    const setSiteAutoRotate = useWebChannelStore((state) => state.setSiteAutoRotate);
+    const addSiteAccount = useWebChannelStore((state) => state.addSiteAccount);
+    const setActiveProfile = useWebChannelStore((state) => state.setActiveProfile);
     const setSearchEngine = useWebChannelStore((state) => state.setSearchEngine);
     const addCustomBookmark = useWebChannelStore((state) => state.addCustomBookmark);
     const removeCustomBookmark = useWebChannelStore((state) => state.removeCustomBookmark);
@@ -44,14 +52,14 @@ export default function WebChannelsPage() {
     const [bmUrl, setBmUrl] = useState("");
 
     const desktopAvailable = isDesktopBrowserAvailable();
-    const loggedInCount = WEB_SITES.filter((site) => getActiveAccount(sites[site.id])?.status === "logged-in").length;
+    const loggedInCount = WEB_SITES.filter((site) => isWebSiteLoggedIn(site.id, sites)).length;
     const surface = canvasGlass(theme);
 
-    const handleOpenSite = (siteId?: WebSiteId) => {
+    const handleOpenSite = (siteId?: WebSiteId, profileKey?: string) => {
         if (!desktopAvailable) {
             message.info("内置保活浏览器窗口已展开（完整网页加载需在 Electron 桌面端运行）");
         }
-        openBrowser(siteId);
+        openBrowser(siteId, profileKey);
     };
 
     const handleSearchSubmit = (event: React.FormEvent) => {
@@ -294,7 +302,9 @@ export default function WebChannelsPage() {
                                                           : "bg-black/5 text-muted-foreground dark:bg-white/8"
                                                 }`}
                                             >
-                                                {isLoggedIn ? (acc?.accountHint ? `已登录 · ${acc.accountHint}` : "已登录") : needsVerify ? "需人工验证" : "未登录"}
+                                                {acc?.accountHint
+                                                    ? `${WEB_ACCOUNT_STATUS_LABEL[acc.status]} · ${acc.accountHint}`
+                                                    : WEB_ACCOUNT_STATUS_LABEL[acc?.status || "unknown"]}
                                             </span>
                                             {isAlive && (
                                                 <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
@@ -302,19 +312,77 @@ export default function WebChannelsPage() {
                                                 </span>
                                             )}
                                         </div>
+
+                                        {(siteState?.accounts.length || 0) > 0 && (
+                                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                                                {siteState.accounts.map((item) => {
+                                                    const activeAcc = item.profileKey === siteState.activeProfileKey;
+                                                    return (
+                                                        <button
+                                                            key={item.profileKey}
+                                                            type="button"
+                                                            onClick={() => setActiveProfile(site.id, item.profileKey)}
+                                                            className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition"
+                                                            style={{
+                                                                borderColor: activeAcc ? theme.accent.base : theme.node.stroke,
+                                                                background: activeAcc ? theme.accent.soft : "transparent",
+                                                                color: activeAcc ? theme.accent.base : theme.node.muted,
+                                                            }}
+                                                        >
+                                                            <span
+                                                                className={`size-1.5 rounded-full ${
+                                                                    item.status === "logged-in"
+                                                                        ? "bg-emerald-500"
+                                                                        : item.status === "logged-out" ||
+                                                                            item.status === "needs-verify" ||
+                                                                            item.status === "quota"
+                                                                          ? "bg-amber-500"
+                                                                          : "bg-stone-400/60"
+                                                                }`}
+                                                            />
+                                                            <span>{item.accountHint || item.label}</span>
+                                                        </button>
+                                                    );
+                                                })}
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        const created = addSiteAccount(site.id);
+                                                        handleOpenSite(site.id, created.profileKey);
+                                                    }}
+                                                    className="inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 text-[11px] opacity-75 transition hover:opacity-100"
+                                                    style={{ borderColor: theme.node.stroke }}
+                                                >
+                                                    <Plus className="size-3" />
+                                                    添加账号
+                                                </button>
+                                            </div>
+                                        )}
                                     </div>
 
                                     <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: theme.node.stroke }}>
-                                        <Tooltip title="关闭时直接发到当前已打开的对话框；开启后每次画布任务自动新建对话">
-                                            <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                                                <Switch
-                                                    size="small"
-                                                    checked={Boolean(siteState?.autoNewChat)}
-                                                    onChange={(checked) => setSiteAutoNewChat(site.id, checked)}
-                                                />
-                                                <span>自动新对话</span>
-                                            </label>
-                                        </Tooltip>
+                                        <div className="flex flex-wrap items-center gap-3">
+                                            <Tooltip title="关闭时按天复用会话；开启后每次画布任务强制新建对话">
+                                                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                                                    <Switch
+                                                        size="small"
+                                                        checked={Boolean(siteState?.autoNewChat)}
+                                                        onChange={(checked) => setSiteAutoNewChat(site.id, checked)}
+                                                    />
+                                                    <span>新对话</span>
+                                                </label>
+                                            </Tooltip>
+                                            <Tooltip title="额度用完或需验证时自动轮换下一个已登录账号重试">
+                                                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
+                                                    <Switch
+                                                        size="small"
+                                                        checked={Boolean(siteState?.autoRotate)}
+                                                        onChange={(checked) => setSiteAutoRotate(site.id, checked)}
+                                                    />
+                                                    <span>自动换号</span>
+                                                </label>
+                                            </Tooltip>
+                                        </div>
 
                                         <div className="flex items-center gap-1.5">
                                             <Button
@@ -329,7 +397,7 @@ export default function WebChannelsPage() {
                                                 size="small"
                                                 type={isLoggedIn ? "default" : "primary"}
                                                 icon={<ExternalLink className="size-3.5" />}
-                                                onClick={() => handleOpenSite(site.id)}
+                                                onClick={() => handleOpenSite(site.id, acc?.profileKey)}
                                             >
                                                 {isLoggedIn ? "打开" : "去登录"}
                                             </Button>

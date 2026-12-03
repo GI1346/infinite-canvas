@@ -6,6 +6,7 @@ import { imageToDataUrl } from "@/services/image-storage";
 import { requestVideoGeneration, storeGeneratedVideo } from "@/services/api/video";
 import { modelOptionLabel, selectableModelsByCapability, type AiConfig, type ModelCapability } from "@/stores/use-config-store";
 import { decodeWebChannelModel, isWebChannelModel } from "@/services/web-channels/catalog";
+import { applyCallOrdinal, webRunModeOf } from "@/services/web-channels/run-config";
 import { useWebChannelStore } from "@/stores/use-web-channel-store";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
@@ -74,11 +75,40 @@ export function usePluginHost(params: PluginHostParams) {
         };
         return {
             generateImage: async (prompt, options) => {
-                const config = { ...buildGenerationConfig(effectiveConfig, undefined, "image"), count: String(options?.count || 1), ...(options?.model ? { model: options.model } : {}), ...(options?.size ? { size: options.size } : {}), ...(options?.quality ? { quality: options.quality } : {}), ...(options?.resolution ? { imageResolution: options.resolution } : {}) };
+                const base = options?.model ? { ...effectiveConfig, model: options.model } : effectiveConfig;
+                const config = {
+                    ...buildGenerationConfig(base, undefined, "image"),
+                    count: String(options?.count || 1),
+                    ...(options?.model ? { model: options.model } : {}),
+                    ...(options?.size ? { size: options.size } : {}),
+                    ...(options?.ratio ? { imageAspectRatio: options.ratio } : {}),
+                    ...(options?.quality ? { quality: options.quality } : {}),
+                    ...(options?.resolution ? { imageResolution: options.resolution } : {}),
+                    ...(options?.background ? { background: options.background, imageBackground: options.background } : {}),
+                    ...(typeof options?.forceNewWebSession === "boolean" ? { forceNewWebSession: options.forceNewWebSession } : {}),
+                };
                 ensureReady(config);
                 const references = toReferences(options?.references);
                 const requestOptions = { signal: options?.signal, waitForCompletion: options?.waitForCompletion, onStageChange: options?.onStageChange };
-                const items = references.length ? await requestEdit(config, prompt, references, requestOptions) : await requestGeneration(config, prompt, requestOptions);
+                const decodedWeb = isWebChannelModel(config.model) ? decodeWebChannelModel(config.model) : null;
+                const webRun = decodedWeb ? webRunModeOf(decodedWeb.siteId, decodedWeb.modelId, "image", Number(config.count) || 1) : null;
+                let items: Awaited<ReturnType<typeof requestGeneration>>;
+                if (webRun && webRun.kind === "serial" && webRun.calls > 1) {
+                    items = [];
+                    for (let i = 0; i < webRun.calls; i += 1) {
+                        const callPrompt = applyCallOrdinal(prompt, i + 1, webRun.calls);
+                        const singleCfg = { ...config, count: "1" };
+                        const part = references.length
+                            ? await requestEdit(singleCfg, callPrompt, references, requestOptions)
+                            : await requestGeneration(singleCfg, callPrompt, requestOptions);
+                        if (part[0]) items.push(part[0]);
+                    }
+                } else {
+                    const effectiveCfg = webRun ? { ...config, count: String(webRun.requestedCount) } : config;
+                    items = references.length
+                        ? await requestEdit(effectiveCfg, prompt, references, requestOptions)
+                        : await requestGeneration(effectiveCfg, prompt, requestOptions);
+                }
                 if (items.length && !options?.signal?.aborted) {
                     options?.onStageChange?.("fetching");
                     options?.onModelResult?.();
@@ -107,7 +137,15 @@ export function usePluginHost(params: PluginHostParams) {
                 return { url: file.url, mimeType: file.mimeType, width: file.width, height: file.height, durationMs: file.durationMs };
             },
             generateText: async (prompt, options) => {
-                const config = { ...buildGenerationConfig(effectiveConfig, undefined, "text"), ...(options?.model ? { model: options.model } : {}) };
+                const base = options?.model ? { ...effectiveConfig, model: options.model } : effectiveConfig;
+                const config = {
+                    ...buildGenerationConfig(base, undefined, "text"),
+                    ...(options?.model ? { model: options.model } : {}),
+                    ...(typeof options?.deepThinking === "boolean" ? { deepThinking: options.deepThinking } : {}),
+                    ...(typeof options?.smartSearch === "boolean" ? { smartSearch: options.smartSearch } : {}),
+                    ...(options?.answerMode ? { answerMode: options.answerMode } : {}),
+                    ...(typeof options?.forceNewWebSession === "boolean" ? { forceNewWebSession: options.forceNewWebSession } : {}),
+                };
                 ensureReady(config);
                 options?.onStageChange?.("submitting");
                 const references = await Promise.all(toReferences(options?.references).map((image) => imageToDataUrl(image, { signal: options?.signal })));

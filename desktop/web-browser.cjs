@@ -193,7 +193,8 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
   }
 
   function getOrCreateSession(profileKey) {
-    const safeKey = sanitizeProfileKey(profileKey);
+    const rawSafe = sanitizeProfileKey(profileKey);
+    const safeKey = rawSafe === 'default' || rawSafe.endsWith('-default') ? 'default' : rawSafe;
     const existing = sessions.get(safeKey);
     if (existing) return existing;
 
@@ -312,9 +313,13 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     for (const tab of tabs.values()) {
       if (tab.view.webContents.isDestroyed()) continue;
       const shouldShow = Boolean(layoutState.visible && layoutState.activeTabId === tab.tabId);
+      const parked = !layoutState.visible && tab.activeTasks > 0;
       try {
         if (shouldShow) {
           tab.view.setBounds(validBounds);
+          tab.view.setVisible(true);
+        } else if (parked) {
+          tab.view.setBounds({ x: -1281, y: 0, width: 1280, height: 800 });
           tab.view.setVisible(true);
         } else {
           // Hide without destroying: retain a valid non-zero viewport so SPAs keep running cleanly.
@@ -567,16 +572,86 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     return wc.debugger;
   }
 
+  const KEY_SPECS = {
+    Enter: { key: 'Enter', code: 'Enter', vk: 13, charText: '\r' },
+    Escape: { key: 'Escape', code: 'Escape', vk: 27 },
+    Backspace: { key: 'Backspace', code: 'Backspace', vk: 8 },
+    Tab: { key: 'Tab', code: 'Tab', vk: 9 },
+    Delete: { key: 'Delete', code: 'Delete', vk: 46 },
+    ArrowDown: { key: 'ArrowDown', code: 'ArrowDown', vk: 40 },
+    ArrowUp: { key: 'ArrowUp', code: 'ArrowUp', vk: 38 },
+    ArrowLeft: { key: 'ArrowLeft', code: 'ArrowLeft', vk: 37 },
+    ArrowRight: { key: 'ArrowRight', code: 'ArrowRight', vk: 39 },
+    a: { key: 'a', code: 'KeyA', vk: 65, charText: 'a' },
+    A: { key: 'a', code: 'KeyA', vk: 65, charText: 'a' },
+  };
+
+  async function dispatchKey(dbg, rawKey, modifiers = 0) {
+    const spec = KEY_SPECS[rawKey] || { key: String(rawKey || 'Enter'), code: String(rawKey || 'Enter'), vk: rawKey === 'Enter' ? 13 : 0, charText: rawKey === 'Enter' ? '\r' : undefined };
+    const down = {
+      type: 'rawKeyDown',
+      key: spec.key,
+      code: spec.code,
+      modifiers,
+      windowsVirtualKeyCode: spec.vk,
+      nativeVirtualKeyCode: spec.vk,
+    };
+    if (spec.key === 'a' && (modifiers & 2) !== 0) {
+      down.commands = ['selectAll'];
+    }
+    await dbg.sendCommand('Input.dispatchKeyEvent', down);
+    if (spec.charText && modifiers === 0) {
+      await dbg.sendCommand('Input.dispatchKeyEvent', {
+        type: 'char',
+        text: spec.charText,
+        unmodifiedText: spec.charText,
+        key: spec.key,
+        code: spec.code,
+        windowsVirtualKeyCode: spec.vk,
+      });
+    }
+    await dbg.sendCommand('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: spec.key,
+      code: spec.code,
+      modifiers,
+      windowsVirtualKeyCode: spec.vk,
+      nativeVirtualKeyCode: spec.vk,
+    });
+  }
+
+  function validateUploadPaths(rawFiles) {
+    const files = Array.isArray(rawFiles) ? rawFiles.map(String).filter(Boolean) : [];
+    if (!files.length) throw new Error('缺少待上传的文件路径');
+    const resolvedUploadRoot = path.resolve(tempUploadRoot);
+    for (const file of files) {
+      const resolved = path.resolve(file);
+      if (!resolved.startsWith(resolvedUploadRoot + path.sep) || !fs.existsSync(resolved)) {
+        throw new Error('仅允许上传画布生成的临时参考文件');
+      }
+    }
+    return files;
+  }
+
   async function runCdpInput(tab, payload) {
     const dbg = await ensureDebugger(tab);
     const action = String(payload?.action || '');
+    if (action === 'move') {
+      const x = Math.round(Number(payload.x));
+      const y = Math.round(Number(payload.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('无效的悬停坐标');
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: 0, pointerType: 'mouse' });
+      return { ok: true };
+    }
     if (action === 'click') {
       const x = Math.round(Number(payload.x));
       const y = Math.round(Number(payload.y));
       if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('无效的点击坐标');
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, button: 'left', clickCount: 1 });
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, button: 'left', clickCount: 1 });
-      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, button: 'left', clickCount: 1 });
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: 0, pointerType: 'mouse' });
+      await new Promise((r) => setTimeout(r, 40));
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, modifiers: 0, pointerType: 'mouse', button: 'left', buttons: 1, clickCount: 1 });
+      await new Promise((r) => setTimeout(r, 55));
+      await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, modifiers: 0, pointerType: 'mouse', button: 'left', buttons: 0, clickCount: 1 });
       return { ok: true };
     }
     if (action === 'type') {
@@ -585,55 +660,21 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
       return { ok: true };
     }
     if (action === 'key') {
-      const key = String(payload.key || 'Enter');
-      const code = String(payload.code || (key === 'Enter' ? 'Enter' : key === 'Backspace' ? 'Backspace' : key === 'Escape' ? 'Escape' : key));
-      const modifiers = Number(payload.modifiers || 0);
-      const windowsVirtualKeyCode = Number(
-        payload.keyCode ||
-          (key === 'Enter' ? 13 : key === 'Backspace' ? 8 : key === 'Escape' ? 27 : key === 'a' || key === 'A' ? 65 : 0),
-      );
-      await dbg.sendCommand('Input.dispatchKeyEvent', {
-        type: 'rawKeyDown',
-        key,
-        code,
-        modifiers,
-        windowsVirtualKeyCode,
-        nativeVirtualKeyCode: windowsVirtualKeyCode,
-      });
-      if (key === 'Enter' && modifiers === 0) {
-        await dbg.sendCommand('Input.dispatchKeyEvent', {
-          type: 'char',
-          text: '\r',
-          unmodifiedText: '\r',
-          key: 'Enter',
-          code: 'Enter',
-          windowsVirtualKeyCode: 13,
-        });
-      }
-      await dbg.sendCommand('Input.dispatchKeyEvent', {
-        type: 'keyUp',
-        key,
-        code,
-        modifiers,
-        windowsVirtualKeyCode,
-        nativeVirtualKeyCode: windowsVirtualKeyCode,
-      });
+      await dispatchKey(dbg, String(payload.key || 'Enter'), Number(payload.modifiers || 0));
+      return { ok: true };
+    }
+    if (action === 'clear') {
+      await dispatchKey(dbg, 'a', 2);
+      await new Promise((r) => setTimeout(r, 30));
+      await dispatchKey(dbg, 'Backspace', 0);
       return { ok: true };
     }
     if (action === 'set-files') {
-      const files = Array.isArray(payload.files) ? payload.files.map(String).filter(Boolean) : [];
-      if (!files.length) throw new Error('缺少待上传的文件路径');
-      // Only permit files created under our controlled temp upload root.
-      const resolvedUploadRoot = path.resolve(tempUploadRoot);
-      for (const file of files) {
-        const resolved = path.resolve(file);
-        if (!resolved.startsWith(resolvedUploadRoot + path.sep) || !fs.existsSync(resolved)) {
-          throw new Error('仅允许上传画布生成的临时参考文件');
-        }
-      }
+      const files = validateUploadPaths(payload.files);
       const selector = String(payload.selector || 'input[type="file"]');
+      const targetExpr = typeof payload.targetExpr === 'string' && payload.targetExpr.trim() ? payload.targetExpr.trim() : '';
       await dbg.sendCommand('DOM.enable');
-      const expr = `(() => {
+      const expr = targetExpr || `(() => {
         const list = Array.from(document.querySelectorAll(${JSON.stringify(selector)}));
         if (!list.length) return null;
         const preferred = list.find((el) => /image|video|\*/i.test(el.getAttribute('accept') || '')) || list[list.length - 1];
@@ -654,6 +695,48 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
         });
       } finally {
         await dbg.sendCommand('Runtime.releaseObject', { objectId }).catch(() => {});
+      }
+      return { ok: true, count: files.length };
+    }
+    if (action === 'choose-files') {
+      const x = Math.round(Number(payload.x));
+      const y = Math.round(Number(payload.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('无效的点击坐标');
+      const files = validateUploadPaths(payload.files);
+      let resolveChooser;
+      const chooserPromise = new Promise((resolve) => { resolveChooser = resolve; });
+      const onMessage = (_event, method, params) => {
+        if (method === 'Page.fileChooserOpened') resolveChooser?.(params?.backendNodeId || 0);
+      };
+      dbg.on('message', onMessage);
+      try {
+        await dbg.sendCommand('Page.enable');
+        await dbg.sendCommand('Page.setInterceptFileChooserDialog', { enabled: true });
+        await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y, modifiers: 0, pointerType: 'mouse' });
+        await new Promise((r) => setTimeout(r, 30));
+        await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mousePressed', x, y, modifiers: 0, pointerType: 'mouse', button: 'left', buttons: 1, clickCount: 1 });
+        await new Promise((r) => setTimeout(r, 45));
+        await dbg.sendCommand('Input.dispatchMouseEvent', { type: 'mouseReleased', x, y, modifiers: 0, pointerType: 'mouse', button: 'left', buttons: 0, clickCount: 1 });
+        const backendNodeId = await Promise.race([
+          chooserPromise,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('上传按钮未打开文件选择器')), 4000)),
+        ]);
+        if (!backendNodeId) throw new Error('上传入口未返回文件输入框');
+        await dbg.sendCommand('DOM.setFileInputFiles', { files, backendNodeId });
+        return { ok: true, count: files.length };
+      } finally {
+        dbg.removeListener('message', onMessage);
+        await dbg.sendCommand('Page.setInterceptFileChooserDialog', { enabled: false }).catch(() => {});
+      }
+    }
+    if (action === 'drop-files') {
+      const x = Math.round(Number(payload.x));
+      const y = Math.round(Number(payload.y));
+      if (!Number.isFinite(x) || !Number.isFinite(y)) throw new Error('无效的拖拽坐标');
+      const files = validateUploadPaths(payload.files);
+      const dragData = { items: [], files, dragOperationsMask: 1 };
+      for (const type of ['dragEnter', 'dragOver', 'drop']) {
+        await dbg.sendCommand('Input.dispatchDragEvent', { type, x, y, data: dragData });
       }
       return { ok: true, count: files.length };
     }
@@ -706,6 +789,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     if (action === 'back' && wc.navigationHistory.canGoBack()) wc.navigationHistory.goBack();
     else if (action === 'forward' && wc.navigationHistory.canGoForward()) wc.navigationHistory.goForward();
     else if (action === 'reload') wc.reload();
+    else if (action === 'reload-hard') wc.reloadIgnoringCache();
     else if (action === 'stop') wc.stop();
     else if (action === 'focus') wc.focus();
     else if (action === 'zoom') {
@@ -728,6 +812,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     } catch {
       // Ignore if unsupported.
     }
+    applyLayout();
     return { ok: true, activeTasks: tab.activeTasks };
   });
 

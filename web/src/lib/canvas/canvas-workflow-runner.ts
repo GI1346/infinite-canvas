@@ -146,18 +146,59 @@ async function runConcurrent(node: CanvasNodeData, host: CanvasWorkflowHost, opt
                 if (row.media.some((media) => media.mediaType !== "image")) throw new Error("此批量入口当前只接收图片参考；视频或音频素材请使用画布原生对应节点");
                 let output: CanvasNodeMetadata;
                 if (mode === "image") {
-                    const result = await host.ai.generateImage(prompt, { model, references, count: 1, size: meta.imageAspectRatio === "auto" ? "auto" : meta.size, resolution: meta.imageResolution, quality: imageQualityForModel(model, meta.quality || host.getConfig().quality), signal, onStageChange: setRowStage });
+                    const result = await host.ai.generateImage(prompt, {
+                        model,
+                        references,
+                        count: 1,
+                        size: meta.imageAspectRatio === "auto" ? "auto" : meta.size,
+                        ratio: meta.imageAspectRatio,
+                        resolution: meta.imageResolution,
+                        quality: imageQualityForModel(model, meta.quality || host.getConfig().quality),
+                        background: meta.background,
+                        forceNewWebSession: meta.forceNewWebSession,
+                        signal,
+                        onStageChange: setRowStage,
+                    });
                     assertRun(host, node.id, run);
                     if (!result.images.length) throw new Error("中转站未返回图片");
                     setRowStage("fetching");
-                    output = { ...imageMetadata(await uploadImage(result.images[0], { signal })), ...finishImageGenerationTiming(startedAt), cropContext };
+                    const uploadedImages = await Promise.all(result.images.map((imgUrl) => uploadImage(imgUrl, { signal })));
+                    const primaryMeta = imageMetadata(uploadedImages[0]!);
+                    output = {
+                        ...primaryMeta,
+                        ...(uploadedImages.length > 1
+                            ? {
+                                  images: uploadedImages.map((img) => ({
+                                      id: nanoid(),
+                                      status: "success" as const,
+                                      content: img.url,
+                                      storageKey: img.storageKey,
+                                      naturalWidth: img.width,
+                                      naturalHeight: img.height,
+                                      bytes: img.bytes,
+                                      mimeType: img.mimeType,
+                                  })),
+                              }
+                            : {}),
+                        ...finishImageGenerationTiming(startedAt),
+                        cropContext,
+                    };
                 } else if (mode === "video") {
                     const result = await host.ai.generateVideo(prompt, { model, references, size: meta.size, seconds: meta.seconds, signal, onStageChange: setRowStage });
                     assertRun(host, node.id, run);
                     setRowStage("fetching");
                     output = { ...videoMetadata(await uploadMediaFile(result.url, "video")), ...finishImageGenerationTiming(startedAt) };
                 } else {
-                    const generated = await host.ai.generateText(prompt, { model, references, signal, onStageChange: setRowStage });
+                    const generated = await host.ai.generateText(prompt, {
+                        model,
+                        references,
+                        deepThinking: meta.deepThinking,
+                        smartSearch: meta.smartSearch,
+                        answerMode: meta.answerMode,
+                        forceNewWebSession: meta.forceNewWebSession,
+                        signal,
+                        onStageChange: setRowStage,
+                    });
                     output = { status: "success", generationStage: undefined, generationStartedAt: undefined, content: generated.text };
                     if (!output.content?.trim()) throw new Error("模型未返回内容");
                 }

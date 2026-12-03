@@ -4,11 +4,12 @@ import { CHARACTER_RECIPE_NODE_TYPE } from "@/types/canvas";
 import { LOCAL_FUSION_NODE_TYPE, FUSION_PATCH_PORT } from "@/lib/canvas/canvas-fusion-ports";
 import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
-import { Clock3, MoreHorizontal, ChevronRight, Copy, Download, Image as ImageIcon, Maximize2, Music2, Plus, Puzzle, RefreshCw, Sparkles, Star, Trash2, Video } from "lucide-react";
+import { Clock3, MoreHorizontal, ChevronRight, Copy, Download, FileText, History, Image as ImageIcon, Info, Maximize2, Music2, Plus, Puzzle, RefreshCw, Sparkles, Star, Trash2, Video } from "lucide-react";
 import { Modal } from "antd";
 import { Popover } from "radix-ui";
 
 import { canvasThemes } from "@/lib/canvas-theme";
+import { MAX_GENERATION_HISTORY } from "@/lib/canvas/canvas-generation-history";
 import { NODE_PANEL_CONTENT_WIDTH, NODE_PANEL_WIDTH } from "@/lib/canvas/canvas-node-size";
 import { clampVideoResolutionToStops, clampVideoSecondsToRange, formatVideoResolutionLabel, inferMediaRatio, inferVideoRatio, videoDurationRangeForModel, videoResolutionStopsForModel } from "@/lib/media-size";
 import { formatBytes } from "@/lib/image-utils";
@@ -20,13 +21,12 @@ import { previewUrlFor, recoverImageUrl, subscribeImagePreviews } from "@/servic
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
 import { CANVAS_NODE_FONT_SIZE } from "@/constant/canvas";
 import { consumeNodeCreated, emitNodeBurst } from "@/lib/canvas/canvas-node-creation";
-import { isNodeDustReassembling, subscribeReassemblingNode } from "@/lib/canvas/canvas-node-dust";
 import { buildNodeContext } from "@/lib/canvas/plugin-node-context";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { decodeChannelModel, modelOptionName, useConfigStore } from "@/stores/use-config-store";
 import { useAssetStore, type TextAsset } from "@/stores/use-asset-store";
 import { CanvasResourceMentionTextarea } from "./canvas-resource-mention-textarea";
-import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type GenerationStage, type Position } from "@/types/canvas";
+import { CanvasNodeType, type CanvasNodeData, type CanvasNodeImage, type CanvasNodeText, type GenerationStage, type NodeGenerationVersion, type Position } from "@/types/canvas";
 import type { CanvasNodeContext, CanvasPluginHost } from "@/types/canvas-plugin";
 import type { CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { useTranslation } from "react-i18next";
@@ -72,6 +72,7 @@ type CanvasNodeProps = {
     onTitleChange: (nodeId: string, title: string) => void;
     onToggleBatch?: (nodeId: string) => void;
     onSetBatchPrimary?: (nodeId: string, itemId: string) => void;
+    onSelectGenerationVersion?: (nodeId: string, index: number) => void;
     onDuplicateBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onDownloadBatchImage?: (node: CanvasNodeData, imageId: string) => void;
     onRetryBatchImage?: (node: CanvasNodeData, imageId: string) => void;
@@ -139,6 +140,7 @@ export const CanvasNode = React.memo(function CanvasNode({
     onTitleChange,
     onToggleBatch,
     onSetBatchPrimary,
+    onSelectGenerationVersion,
     onDuplicateBatchImage,
     onDownloadBatchImage,
     onRetryBatchImage,
@@ -151,10 +153,6 @@ export const CanvasNode = React.memo(function CanvasNode({
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
     const [hovered, setHovered] = useState(false);
-    const isDustReassembling = useSyncExternalStore(
-        subscribeReassemblingNode,
-        () => isNodeDustReassembling(data.id),
-    );
     // 只有本次新建的节点会拿到一次彩点扩散，打开已有画布不重放。
     // 只有本次新建的节点会触发一次整屏点阵特效：把自身屏幕中心点广播给画布层。
     const [bursting, setBursting] = useState(() => consumeNodeCreated(data.id));
@@ -421,7 +419,6 @@ export const CanvasNode = React.memo(function CanvasNode({
                 // 对它们加 transition 会在缩放画布时与视口位移不同步，导致节点乱跳。
                 transition: "box-shadow 200ms ease",
                 contain: "layout style",
-                ...(isDustReassembling ? { opacity: 0, pointerEvents: "none" } : undefined),
             }}
             onMouseEnter={() => {
                 setHovered(true);
@@ -430,7 +427,7 @@ export const CanvasNode = React.memo(function CanvasNode({
                 setHovered(false);
             }}
             onMouseDownCapture={(event) => {
-                if (event.target instanceof Element && event.target.closest("[data-table-cell-image],[data-table-image-preview]")) return;
+                if (event.target instanceof Element && event.target.closest("[data-table-cell-image],[data-table-image-preview],[data-generation-history]")) return;
                 if (!referenceSelectionState && (data.type !== CHARACTER_RECIPE_NODE_TYPE || event.currentTarget.contains(event.target as Node))) onSelectCapture?.(event, data.id);
             }}
             onContextMenu={(event) => {
@@ -587,6 +584,17 @@ export const CanvasNode = React.memo(function CanvasNode({
                     {nodeContent}
                 </div>
 
+                {(data.metadata?.generationHistory?.length ?? 0) > 1 && onSelectGenerationVersion && !referenceSelectionState ? (
+                    <GenerationHistoryControl
+                        node={data}
+                        theme={theme}
+                        visible={hovered || isSelected}
+                        belowBatchBadge={isBatchRoot}
+                        avoidHeaderMenu={data.type === CanvasNodeType.Text}
+                        onSelectVersion={(index) => onSelectGenerationVersion(data.id, index)}
+                    />
+                ) : null}
+
                 {hasImageContent ? <ImageInfoBar node={data} showBytes={showImageInfo} /> : null}
 
                 {!isGroup && !isEmptyArtboard && data.type !== CanvasNodeType.Text && !hasImageContent && !hasVideoContent && !hasAudioContent ? <div className="pointer-events-none absolute inset-x-0 bottom-0 h-12" style={{ background: `linear-gradient(to top, ${theme.canvas.background}66, transparent)` }} /> : null}
@@ -648,13 +656,173 @@ export const CanvasNode = React.memo(function CanvasNode({
     );
 });
 
+function formatHistoryTimestamp(timestamp?: number): string {
+    if (!timestamp || !Number.isFinite(timestamp)) return "";
+    const date = new Date(timestamp);
+    const pad = (value: number) => String(value).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+function HistoryVersionThumbnail({
+    nodeType,
+    version,
+    title,
+    theme,
+}: {
+    nodeType: CanvasNodeType | string;
+    version: NodeGenerationVersion;
+    title: string;
+    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+}) {
+    const previewUrl = useSyncExternalStore(subscribeImagePreviews, () => previewUrlFor(version.storageKey));
+    const src = previewUrl || version.content;
+    if (nodeType === CanvasNodeType.Image && src) {
+        return <img src={src} alt={title} draggable={false} className="block h-full w-full select-none object-cover" />;
+    }
+    const Icon = nodeType === CanvasNodeType.Video ? Video : nodeType === CanvasNodeType.Audio ? Music2 : nodeType === CanvasNodeType.Text ? FileText : ImageIcon;
+    return <Icon className="size-4 opacity-75" style={{ color: theme.node.muted }} />;
+}
+
+function GenerationHistoryControl({
+    node,
+    theme,
+    visible,
+    belowBatchBadge,
+    avoidHeaderMenu,
+    onSelectVersion,
+}: {
+    node: CanvasNodeData;
+    theme: (typeof canvasThemes)[keyof typeof canvasThemes];
+    visible: boolean;
+    belowBatchBadge: boolean;
+    avoidHeaderMenu?: boolean;
+    onSelectVersion: (index: number) => void;
+}) {
+    const [open, setOpen] = useState(false);
+    const versions = node.metadata?.generationHistory ?? [];
+    const activeIndex = node.metadata?.activeHistoryIndex ?? versions.length - 1;
+    const busy = node.metadata?.status === "loading";
+    const shown = visible || open;
+    const stopPropagation = (event: React.SyntheticEvent) => event.stopPropagation();
+
+    return (
+        <Popover.Root open={open} onOpenChange={setOpen}>
+            <div
+                data-generation-history
+                data-node-toolbar
+                data-canvas-no-zoom
+                className={`absolute z-[35] transition-opacity duration-150 ${avoidHeaderMenu ? "right-9 top-2" : `right-2.5 ${belowBatchBadge ? "top-12" : "top-2.5"}`} ${shown ? "pointer-events-auto opacity-100" : "pointer-events-none opacity-0 group-hover/node:pointer-events-auto group-hover/node:opacity-100"}`}
+                onPointerDown={stopPropagation}
+                onMouseDown={stopPropagation}
+                onClick={stopPropagation}
+            >
+                <Popover.Trigger asChild>
+                    <button
+                        type="button"
+                        aria-label="节点历史"
+                        title="节点历史"
+                        className="flex size-8 items-center justify-center rounded-xl border shadow-[0_6px_18px_rgba(15,23,42,.18)] backdrop-blur-md transition duration-150 hover:scale-[1.03]"
+                        style={{
+                            background: theme.toolbar.panel,
+                            borderColor: open ? theme.accent.base : theme.toolbar.border,
+                            color: open ? theme.accent.base : theme.toolbar.activeText,
+                        }}
+                    >
+                        <History className="size-4" />
+                    </button>
+                </Popover.Trigger>
+            </div>
+            <Popover.Portal>
+                <Popover.Content
+                    aria-label="节点历史"
+                    data-generation-history
+                    data-node-toolbar
+                    data-canvas-overlay
+                    data-canvas-no-zoom
+                    data-canvas-shortcuts-ignore
+                    side="right"
+                    align="start"
+                    sideOffset={10}
+                    collisionPadding={12}
+                    className="z-[1200] w-[232px] max-w-[calc(100vw-24px)] rounded-2xl border p-2.5 shadow-2xl outline-none backdrop-blur-xl"
+                    style={{
+                        background: theme.node.panel,
+                        borderColor: theme.node.stroke,
+                        color: theme.node.text,
+                        boxShadow: theme.toolbar.shadow,
+                    }}
+                    onPointerDown={stopPropagation}
+                    onMouseDown={stopPropagation}
+                    onClick={stopPropagation}
+                    onKeyDown={stopPropagation}
+                    onWheel={stopPropagation}
+                >
+                    <div className="mb-2 flex items-center justify-between px-1">
+                        <span className="text-xs font-semibold">节点历史</span>
+                        <span className="inline-flex items-center gap-1 text-[11px] tabular-nums" style={{ color: theme.node.muted }}>
+                            <span>{versions.length}/{MAX_GENERATION_HISTORY}</span>
+                            <span title={`最多保留最近 ${MAX_GENERATION_HISTORY} 个版本`} className="inline-flex items-center opacity-75">
+                                <Info className="size-3" />
+                            </span>
+                        </span>
+                    </div>
+                    <div className="max-h-[296px] space-y-1 overflow-y-auto pr-0.5">
+                        {versions
+                            .map((version, index) => ({ version, index }))
+                            .reverse()
+                            .map(({ version, index }) => {
+                                const isCurrent = index === activeIndex;
+                                const formattedTime = formatHistoryTimestamp(version.createdAt);
+                                return (
+                                    <button
+                                        key={version.id || index}
+                                        type="button"
+                                        data-history-index={index}
+                                        disabled={busy}
+                                        onClick={() => onSelectVersion(index)}
+                                        className="flex w-full items-center gap-2.5 rounded-xl border px-2 py-1.5 text-left transition hover:bg-black/[0.04] disabled:cursor-not-allowed disabled:opacity-50 dark:hover:bg-white/[0.06]"
+                                        style={{
+                                            background: isCurrent ? theme.accent.soft : "transparent",
+                                            borderColor: isCurrent ? `${theme.accent.base}55` : "transparent",
+                                        }}
+                                    >
+                                        <span
+                                            className="flex size-8 shrink-0 items-center justify-center overflow-hidden rounded-lg border"
+                                            style={{ background: theme.glass.inset, borderColor: theme.node.stroke }}
+                                        >
+                                            <HistoryVersionThumbnail nodeType={node.type} version={version} title={node.title} theme={theme} />
+                                        </span>
+                                        <span className="min-w-0 flex-1 truncate font-mono text-[11px] tabular-nums" style={{ color: isCurrent ? theme.node.text : theme.node.muted }}>
+                                            {formattedTime || `版本 ${index + 1}`}
+                                        </span>
+                                        {isCurrent ? (
+                                            <span
+                                                className="shrink-0 rounded-md px-1.5 py-0.5 text-[10px] font-medium"
+                                                style={{ background: theme.accent.soft, color: theme.accent.base }}
+                                            >
+                                                当前
+                                            </span>
+                                        ) : null}
+                                    </button>
+                                );
+                            })}
+                    </div>
+                </Popover.Content>
+            </Popover.Portal>
+        </Popover.Root>
+    );
+}
+
 function NodeContent(props: NodeContentRendererProps) {
     if (props.node.type === CanvasNodeType.Config && props.renderNodeContent) return props.renderNodeContent(props.node);
     if (props.isBatchRoot && props.node.type === CanvasNodeType.Image) return <ImageNodeContent {...props} />;
     if (props.node.type === CanvasNodeType.Text && (Boolean(props.node.metadata?.content) || (props.node.metadata?.texts?.length && (props.node.metadata.status !== "error" || props.node.metadata.texts.some((text) => text.content))))) return <TextContent {...props} />;
     const workflowDefinition = (props.node.type.startsWith("dxos:") || props.node.type === LOCAL_FUSION_NODE_TYPE || props.node.type === CHARACTER_RECIPE_NODE_TYPE) ? getNodeDefinition(props.node.type) : undefined;
     if (workflowDefinition?.Content && props.pluginContext) { const Content = workflowDefinition.Content; return <Content ctx={props.pluginContext} />; }
-    if (props.node.metadata?.status === "loading") return <LoadingContent theme={props.theme} stage={props.node.metadata.generationStage} startedAt={props.node.metadata.generationStartedAt} showTimer />;
+    const hasExistingMedia =
+        (props.node.type === CanvasNodeType.Image && Boolean(props.node.metadata?.content || props.node.metadata?.images?.some((image) => Boolean(image.content)))) ||
+        (props.node.type === CanvasNodeType.Video && Boolean(props.node.metadata?.content));
+    if (props.node.metadata?.status === "loading" && !hasExistingMedia) return <LoadingContent theme={props.theme} stage={props.node.metadata.generationStage} startedAt={props.node.metadata.generationStartedAt} showTimer />;
     if (props.node.metadata?.status === "error") return <ErrorContent node={props.node} theme={props.theme} onRetry={props.onRetry} />;
 
     const Renderer = nodeContentRenderers[props.node.type as CanvasNodeType];
@@ -827,7 +995,10 @@ function TextContent({ node, theme, isEditingContent, showPanel, textareaRef, me
                         onPointerDown={(event) => event.stopPropagation()}
                     />
                 ) : content ? (
-                    <div className="thin-scrollbar block min-h-0 w-full flex-1 overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-2.5 pb-2.5 font-sans" style={textStyle}>
+                    <div
+                        className={`thin-scrollbar block min-h-0 w-full flex-1 overflow-y-auto whitespace-pre-wrap break-words bg-transparent px-2.5 pb-2.5 font-sans transition duration-200 ${node.metadata?.status === "loading" && !primaryText?.content ? "opacity-65 blur-[2px]" : ""}`}
+                        style={textStyle}
+                    >
                         {content}
                     </div>
                 ) : primaryText ? (
@@ -1013,7 +1184,27 @@ function VideoNodeContent({ node, theme }: NodeContentRendererProps) {
             </div>
         );
     }
-    return <video src={meta.content} controls className="h-full w-full rounded-[14px] bg-black object-contain" data-canvas-video={node.id} data-canvas-no-zoom />;
+    const isLoadingVideo = meta.status === "loading";
+    return (
+        <div className="relative h-full w-full overflow-hidden rounded-[14px]">
+            <video
+                src={meta.content}
+                controls={!isLoadingVideo}
+                style={isLoadingVideo ? { filter: "blur(12px)" } : undefined}
+                className={`h-full w-full rounded-[14px] bg-black object-contain transition-[filter,transform] duration-200 ${isLoadingVideo ? "pointer-events-none scale-[1.04]" : ""}`}
+                data-canvas-video={node.id}
+                data-canvas-no-zoom
+            />
+            {isLoadingVideo && (
+                <div
+                    className="pointer-events-none absolute inset-0"
+                    style={{ background: theme === canvasThemes.light ? "rgba(255,255,255,0.58)" : "rgba(0,0,0,0.42)" }}
+                >
+                    <LoadingContent theme={theme} stage={meta.generationStage} startedAt={meta.generationStartedAt} showTimer />
+                </div>
+            )}
+        </div>
+    );
 }
 
 function AudioNodeContent({ node, theme }: NodeContentRendererProps) {
@@ -1122,6 +1313,9 @@ function ImageContent({
           })
         : undefined;
 
+    const isLoadingImage = Boolean(primaryContent && node.metadata?.status === "loading");
+    const imageFilter = [node.metadata?.previewFilter, isLoadingImage ? "blur(12px)" : ""].filter(Boolean).join(" ") || undefined;
+
     return (
         <BatchFrame batchCount={batchCount} batchExpanded={batchExpanded}>
             {batchExpanded
@@ -1138,17 +1332,19 @@ function ImageContent({
                         storageKey={primaryKey}
                         alt={node.title}
                         draggable={false}
-                        style={{ filter: node.metadata?.previewFilter || undefined }}
+                        style={{ filter: imageFilter }}
                         onDragStart={(event) => event.preventDefault()}
-                        className={`pointer-events-none block h-full w-full select-none ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
+                        className={`pointer-events-none block h-full w-full select-none transition-[filter,transform] duration-200 ${isLoadingImage ? "scale-[1.04]" : ""} ${node.metadata?.freeResize ? "object-fill" : "object-contain"}`}
                     />
                 ) : (
                     <ImageSlotStatus image={primaryImage} fallbackStage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} />
                 )}
-                {primaryContent && node.metadata?.status === "loading" && (
-                    <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-1.5 bg-black/35 px-3 text-center backdrop-blur-[1px]">
-                        <span data-generation-stage className="rounded-full bg-black/70 px-2.5 py-0.5 text-[11px] font-medium text-white shadow-sm">{formatGenerationStageLabel(node.metadata.generationStage)}</span>
-                        <LiveGenerationTimer startedAt={node.metadata.generationStartedAt} />
+                {isLoadingImage && (
+                    <div
+                        className="pointer-events-none absolute inset-0"
+                        style={{ background: theme === canvasThemes.light ? "rgba(255,255,255,0.58)" : "rgba(0,0,0,0.42)" }}
+                    >
+                        <LoadingContent theme={theme} stage={node.metadata?.generationStage} startedAt={node.metadata?.generationStartedAt} showTimer />
                     </div>
                 )}
                 {node.metadata?.previewFilter ? <span className="canvas-preview-badge">效果预览</span> : null}

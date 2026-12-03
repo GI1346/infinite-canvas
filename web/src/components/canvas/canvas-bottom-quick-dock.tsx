@@ -9,12 +9,18 @@ import { getGenerationCount, newGenerationMetadata } from "@/lib/canvas/canvas-g
 import { imageQualityForModel, imageQualityOptions } from "@/lib/image-quality";
 import { inferMediaRatio, inferMediaScale, mediaRatioOptions, mediaScaleOptions } from "@/lib/media-size";
 import { ensureImagePreview, getImagePreviewRevision, previewUrlFor, subscribeImagePreviews } from "@/services/image-storage";
-import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { WebChannelImageControls, defaultWebNodeMetadataPatch } from "./web-channel-param-controls";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import type { CanvasNodeData } from "@/types/canvas";
 import { AspectRatioPicker } from "./canvas-aspect-ratio-picker";
-import { CapsuleSlider } from "./canvas-capsule-slider";
+import {
+    OptionGridPicker,
+    buildCountGridItems,
+    buildQualityGridItems,
+    buildScaleGridItems,
+} from "./canvas-option-grid-picker";
 import { VideoPresetPromptsModal } from "./canvas-video-modals";
 
 export interface QuickDockHistoryItem { id: string; text: string; createdAt: number; refCount: number }
@@ -26,6 +32,8 @@ export interface QuickDockSubmission {
     aspectRatio: string;
     resolution: string;
     quality: string;
+    background?: string;
+    forceNewWebSession?: boolean;
     count: number;
 }
 export interface CanvasBottomQuickDockProps {
@@ -113,9 +121,9 @@ function QuickDockParamMenu({
                     align="center"
                     sideOffset={10}
                     collisionPadding={12}
-                    className={`bf-spring-pop z-[1250] max-w-[calc(100vw-24px)] border shadow-2xl outline-none ${wide ? "rounded-2xl p-3" : "rounded-xl p-2.5"}`}
+                    className="bf-spring-pop z-[1250] max-w-[calc(100vw-24px)] rounded-2xl border p-3 shadow-2xl outline-none"
                     style={{
-                        width: wide ? 340 : 248,
+                        width: wide ? 340 : 280,
                         background: theme.node.panel,
                         color: theme.node.text,
                         borderColor: theme.node.stroke,
@@ -146,6 +154,8 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
     const [ratioOpenVersion, setRatioOpenVersion] = useState(0);
     const [resolution, setResolution] = useState(defaults.imageResolution || inferMediaScale(defaults.size || config.size));
     const [quality, setQuality] = useState(defaults.quality || config.quality);
+    const [background, setBackground] = useState(defaults.background || config.imageBackground || config.background || "auto");
+    const [forceNewWebSession, setForceNewWebSession] = useState(Boolean(defaults.forceNewWebSession));
     const [count, setCount] = useState(getGenerationCount(String(defaults.count || config.canvasImageCount || config.count)));
     const [prompt, setPrompt] = useState(""), [history, setHistory] = useState(readHistory);
     const [historyOpen, setHistoryOpen] = useState(false), [presetModalOpen, setPresetModalOpen] = useState(false), [query, setQuery] = useState("");
@@ -182,12 +192,34 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
         try { localStorage.setItem(historyKey, JSON.stringify(next)); } catch { /* Keep session history if storage is full. */ }
     };
     const isWebModel = isWebChannelModel(model);
+    const webModelMeta = isWebModel ? getWebModelMeta(model) : undefined;
+    const handleModelChange = (nextModel: string) => {
+        setModel(nextModel);
+        if (isWebChannelModel(nextModel)) {
+            const p = defaultWebNodeMetadataPatch(nextModel, quality);
+            if (p.imageAspectRatio !== undefined) setRatio(p.imageAspectRatio);
+            if (p.imageResolution !== undefined) setResolution(p.imageResolution);
+            if (p.quality !== undefined) setQuality(p.quality);
+            if (p.background !== undefined) setBackground(p.background);
+            if (p.count !== undefined) setCount(p.count);
+        }
+    };
     const submit = async () => {
         const text = prompt.trim();
         if (submittingRef.current || !canSubmit) return;
         submittingRef.current = true; setSubmitting(true);
         const sourceNodeIds = selectedNodes.map(({ id }) => id);
-        const payload = { prompt: text, sourceNodeIds, extraUploads: uploads, model, aspectRatio: ratio, resolution, quality: imageQualityForModel(model, quality), count: isWebModel ? 1 : count };
+        const payload: QuickDockSubmission = {
+            prompt: text,
+            sourceNodeIds,
+            extraUploads: uploads,
+            model,
+            aspectRatio: ratio,
+            resolution,
+            quality: isWebModel ? quality : imageQualityForModel(model, quality),
+            ...(isWebModel ? { background, forceNewWebSession } : {}),
+            count,
+        };
         try {
             const result = await onSubmitGenerate(payload);
             if (!result?.createdNodeIds.length) return;
@@ -258,90 +290,96 @@ export function CanvasBottomQuickDock({ isOpen, onOpenChange, selectedNodes, onS
                     setUploads((all) => [...all, ...added]); event.currentTarget.value = "";
                 }} />
                 <div className="ml-auto flex min-w-0 flex-wrap items-center justify-end gap-1.5">
-                    <div className="min-w-0 max-w-[140px] flex-1"><ModelPicker config={config} value={model} onChange={setModel} fullWidth groupByChannel="list" menuZoom={1} disabled={submitting} capability="image" ariaLabel="快捷生图模型" className="!h-7 !min-w-0 !gap-1 !rounded-xl !px-2 !text-[11px] [&>span:first-child]:size-4 [&>span:first-child]:text-[9px]" onMissingConfig={() => useConfigStore.getState().openConfigDialog(true)} /></div>
-                    <div className="inline-flex h-7 items-center gap-0.5 rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
-                        <QuickDockParamMenu
-                            label="比例"
-                            ariaLabel="快捷生图比例"
-                            display={ratio === "auto" ? "自动" : ratio}
-                            disabled={submitting}
-                            wide
-                            onOpenChange={(open) => {
-                                if (open) setRatioOpenVersion((v) => v + 1);
-                            }}
-                        >
-                            {(closeMenu) => (
-                                <AspectRatioPicker
-                                    theme={theme}
-                                    options={mediaRatioOptions}
-                                    value={ratio}
-                                    onChange={setRatio}
-                                    onDone={closeMenu}
-                                    title="画幅比例"
-                                    allowCustom
-                                    customLabel="自定义比例"
-                                    customInputAriaLabel="自定义快捷生图比例"
-                                    resetCustomSignal={ratioOpenVersion}
-                                />
-                            )}
-                        </QuickDockParamMenu>
-                        <QuickDockParamMenu label="清晰度" ariaLabel="快捷生图清晰度" title={isWebModel ? "网页端账号暂不支持自定义清晰度" : "清晰度"} display={isWebModel ? "默认" : resolution === "auto" ? "自动" : resolution.toUpperCase()} disabled={submitting || isWebModel}>
-                            {() => (
-                                <CapsuleSlider
-                                    theme={theme}
-                                    title="清晰度"
-                                    valueLabel={resolution === "auto" ? "自动" : resolution.toUpperCase()}
-                                    min={0}
-                                    max={mediaScaleOptions.length - 1}
-                                    value={resIdx}
-                                    ariaLabel="快捷生图清晰度滑块"
-                                    stops={mediaScaleOptions.map((item, i) => ({ value: i, label: item === "auto" ? "自动" : item.toUpperCase() }))}
-                                    onChange={(nextIdx) => {
-                                        const picked = mediaScaleOptions[nextIdx];
-                                        if (picked) setResolution(picked);
+                    <div className="min-w-0 max-w-[140px] flex-1"><ModelPicker config={config} value={model} onChange={handleModelChange} fullWidth groupByChannel="list" menuZoom={1} disabled={submitting} capability="image" ariaLabel="快捷生图模型" className="!h-7 !min-w-0 !gap-1 !rounded-xl !px-2 !text-[11px] [&>span:first-child]:size-4 [&>span:first-child]:text-[9px]" onMissingConfig={() => useConfigStore.getState().openConfigDialog(true)} /></div>
+                    <div className="inline-flex min-h-7 flex-wrap items-center gap-0.5 rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
+                        {webModelMeta ? (
+                            <WebChannelImageControls
+                                meta={webModelMeta}
+                                ratio={ratio}
+                                resolution={resolution}
+                                quality={quality}
+                                background={background}
+                                count={count}
+                                forceNewWebSession={forceNewWebSession}
+                                disabled={submitting}
+                                compact
+                                fixedZoom={1}
+                                onChange={(next) => {
+                                    if (next.ratio !== undefined) setRatio(next.ratio);
+                                    if (next.resolution !== undefined) setResolution(next.resolution);
+                                    if (next.quality !== undefined) setQuality(next.quality);
+                                    if (next.background !== undefined) setBackground(next.background);
+                                    if (next.count !== undefined) setCount(next.count);
+                                    if (next.forceNewWebSession !== undefined) setForceNewWebSession(next.forceNewWebSession);
+                                }}
+                            />
+                        ) : (
+                            <>
+                                <QuickDockParamMenu
+                                    label="比例"
+                                    ariaLabel="快捷生图比例"
+                                    display={ratio === "auto" ? "自动" : ratio}
+                                    disabled={submitting}
+                                    wide
+                                    onOpenChange={(open) => {
+                                        if (open) setRatioOpenVersion((v) => v + 1);
                                     }}
-                                />
-                            )}
-                        </QuickDockParamMenu>
-                        <QuickDockParamMenu label="质量" ariaLabel="快捷生图质量" title={isWebModel ? "网页端账号暂不支持自定义质量" : "质量"} display={isWebModel ? "默认" : activeQuality === "auto" ? "自动" : activeQuality} disabled={submitting || isWebModel || !supportedQualities.length}>
-                            {() => (
-                                <CapsuleSlider
-                                    theme={theme}
-                                    title="生成质量"
-                                    valueLabel={activeQuality === "auto" ? "自动" : activeQuality}
-                                    min={0}
-                                    max={Math.max(0, qualityList.length - 1)}
-                                    value={qualityIdx}
-                                    ariaLabel="快捷生图质量滑块"
-                                    stops={qualityList.map((item, i) => ({ value: i, label: item === "auto" ? "自动" : item }))}
-                                    onChange={(nextIdx) => {
-                                        const picked = qualityList[nextIdx];
-                                        if (picked) setQuality(picked);
-                                    }}
-                                />
-                            )}
-                        </QuickDockParamMenu>
-                        <QuickDockParamMenu label="张数" ariaLabel="快捷生图张数" title={isWebModel ? "网页端账号暂不支持自定义数量" : "张数"} display={isWebModel ? "1张" : `${count}张`} accentValue={!isWebModel} disabled={submitting || isWebModel}>
-                            {() => (
-                                <CapsuleSlider
-                                    theme={theme}
-                                    title="生成数量"
-                                    valueLabel={`${count}张`}
-                                    min={1}
-                                    max={15}
-                                    value={count}
-                                    ariaLabel="快捷生图数量滑块"
-                                    stops={[
-                                        { value: 1, label: "1张" },
-                                        { value: 2, label: "2张" },
-                                        { value: 4, label: "4张" },
-                                        { value: 8, label: "8张" },
-                                        { value: 15, label: "15张" },
-                                    ]}
-                                    onChange={(next) => setCount(Math.max(1, Math.min(15, next)))}
-                                />
-                            )}
-                        </QuickDockParamMenu>
+                                >
+                                    {(closeMenu) => (
+                                        <AspectRatioPicker
+                                            theme={theme}
+                                            options={mediaRatioOptions}
+                                            value={ratio}
+                                            onChange={setRatio}
+                                            onDone={closeMenu}
+                                            title="画幅比例"
+                                            allowCustom
+                                            customLabel="自定义比例"
+                                            customInputAriaLabel="自定义快捷生图比例"
+                                            resetCustomSignal={ratioOpenVersion}
+                                        />
+                                    )}
+                                </QuickDockParamMenu>
+                                <QuickDockParamMenu label="清晰度" ariaLabel="快捷生图清晰度" title="清晰度" display={resolution === "auto" ? "自动" : resolution.toUpperCase()} disabled={submitting}>
+                                    {(closeMenu) => (
+                                        <OptionGridPicker
+                                            theme={theme}
+                                            title="清晰度"
+                                            options={buildScaleGridItems(mediaScaleOptions)}
+                                            value={mediaScaleOptions[resIdx] || mediaScaleOptions[0]}
+                                            columns={3}
+                                            onChange={setResolution}
+                                            onDone={closeMenu}
+                                        />
+                                    )}
+                                </QuickDockParamMenu>
+                                <QuickDockParamMenu label="质量" ariaLabel="快捷生图质量" title="质量" display={activeQuality === "auto" ? "自动" : activeQuality} disabled={submitting || !supportedQualities.length}>
+                                    {(closeMenu) => (
+                                        <OptionGridPicker
+                                            theme={theme}
+                                            title="生成质量"
+                                            options={buildQualityGridItems(qualityList)}
+                                            value={activeQuality}
+                                            onChange={setQuality}
+                                            onDone={closeMenu}
+                                        />
+                                    )}
+                                </QuickDockParamMenu>
+                                <QuickDockParamMenu label="张数" ariaLabel="快捷生图张数" title="张数" display={`${count}张`} accentValue disabled={submitting} wide>
+                                    {(closeMenu) => (
+                                        <OptionGridPicker
+                                            theme={theme}
+                                            title="生成数量"
+                                            options={buildCountGridItems(15, "张")}
+                                            value={String(count)}
+                                            columns={5}
+                                            onChange={(next) => setCount(Math.max(1, Math.min(15, Number(next) || 1)))}
+                                            onDone={closeMenu}
+                                        />
+                                    )}
+                                </QuickDockParamMenu>
+                            </>
+                        )}
                     </div>
                     <button type="button" aria-label="提交快捷生图" title="生成 (Ctrl+Enter)" disabled={!canSubmit || submitting} className="grid size-7 shrink-0 place-items-center rounded-xl text-white shadow-sm transition hover:opacity-95 disabled:opacity-40" style={{ backgroundImage: "linear-gradient(135deg, #0ea977, #12896a)" }} onClick={() => void submit()}><Send className="size-3.5" /></button>
                 </div>

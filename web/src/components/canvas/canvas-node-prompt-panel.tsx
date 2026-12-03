@@ -4,16 +4,17 @@ import { Button, Modal, Tooltip } from "antd";
 import { useTranslation } from "react-i18next";
 
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
-import { inferMediaScale } from "@/lib/media-size";
+import { inferMediaRatio, inferMediaScale } from "@/lib/media-size";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { WebChannelChatControls, WebChannelUnifiedImageControls, buildWebImageMetadataPatch, defaultWebNodeMetadataPatch } from "./web-channel-param-controls";
 import { useCanvasImageSettingsStore } from "@/stores/canvas/use-canvas-image-settings-store";
 import { ModelPicker } from "@/components/model-picker";
-import { useConfigStore, useEffectiveConfig, type AiConfig } from "@/stores/use-config-store";
+import { useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
 import { CanvasPromptChipInput, type PromptChipInputHandle } from "./canvas-prompt-chip-input";
-import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasVideoNodePanel } from "./canvas-video-node-panel";
 import { VideoPresetPromptsModal } from "./canvas-video-modals";
 import { CanvasTextSettingsPopover } from "./canvas-text-settings-popover";
@@ -73,7 +74,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
     const [prompt, setPrompt] = useState(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
     const [expanded, setExpanded] = useState(false);
     const [collapsed, setCollapsed] = useState(false), [exploring, setExploring] = useState(false), [presetModalOpen, setPresetModalOpen] = useState(false);
-    const mediaPanel = mode === "image" || mode === "video";
+    const mediaPanel = mode === "image";
     const imageNumbers = new Map(mentionReferences.filter((item) => item.active && item.kind === "image").map(({ nodeId }, index) => [nodeId, index + 1]));
     const upstreamNodes = connectedNodes.flatMap((input) => input.type === CanvasNodeType.Group ? getGroupResourceNodes(input.id, nodes) : [input]);
     const canGenerate = Boolean(prompt.trim()) || (!modeOverride && buildCanvasResourceReferences(upstreamNodes).some((reference) => Boolean(reference.text?.trim())));
@@ -117,7 +118,7 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
 
 
     const renderPanel = (large: boolean) => <div
-            data-canvas-no-zoom data-config-video={mode === "video" || undefined} data-expanded={large || undefined} inert={mediaPanel && !large && expanded}
+            data-canvas-no-zoom data-expanded={large || undefined} inert={mediaPanel && !large && expanded}
             className={`flex min-w-0 flex-col gap-2 border p-3 ${large ? "h-[min(72dvh,760px)] rounded-[20px]" : "rounded-2xl shadow-2xl backdrop-blur"}`}
             style={{ ...(large ? {} : { background: theme.toolbar.panel, boxShadow: theme.toolbar.shadow }), borderColor: theme.toolbar.border, color: theme.node.text }}
             onMouseDown={(event) => event.stopPropagation()}
@@ -148,32 +149,82 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
                     </Tooltip>}
                     {mediaPanel && onAddImageReference && <button type="button" className="shrink-0 rounded-lg px-2 py-1 text-xs font-semibold hover:opacity-75" style={{ background: theme.accent.soft, color: theme.toolbar.activeText }} onClick={() => setExploring(true)}>探索</button>}
                     {mode === "image" ? (
-                        <>
-                            <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => applyImageConfig({ model })} capability="image" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
-                            <CanvasImageSettingsPopover
-                                config={config}
-                                placement="topLeft"
-                                buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3"
-                                onConfigChange={(key, value) => applyImageConfig(key === "count" ? { count: Number(value) || 1 } : key === "size" ? { size: value, imageResolution: inferMediaScale(value) } : { [key]: value })}
-                                onMissingConfig={() => openConfigDialog(true)}
-                                onOpenChange={onImageSettingsOpenChange}
-                            />
-                        </>
-                    ) : mode === "video" ? (
-                        <>
-                            <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="video" onMissingConfig={() => { if (large) close(); openConfigDialog(true); }} className="!h-8 !rounded-xl !text-xs max-w-[190px]" />
-                            <CanvasVideoSettingsPopover config={config} buttonClassName="!h-10 !max-w-[220px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, videoConfigPatch(key, value))} />
-                        </>
+                        (() => {
+                            const webImageMeta = isWebChannelModel(config.model) ? getWebModelMeta(config.model) : undefined;
+                            return (
+                                <>
+                                    <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => applyImageConfig(isWebChannelModel(model) ? defaultWebNodeMetadataPatch(model, config.quality) : { model })} capability="image" onMissingConfig={() => openConfigDialog(true)} className="max-w-[190px]" />
+                                    {webImageMeta ? (
+                                        <WebChannelUnifiedImageControls
+                                            meta={webImageMeta}
+                                            ratio={node.metadata?.imageAspectRatio || (node.metadata?.size && node.metadata.size !== "2048x2048" ? inferMediaRatio(node.metadata.size) : undefined)}
+                                            resolution={node.metadata?.imageResolution}
+                                            imageFormat={node.metadata?.imageFormat}
+                                            quality={node.metadata?.quality ?? config.quality}
+                                            background={node.metadata?.background ?? config.background}
+                                            count={node.metadata?.count}
+                                            forceNewWebSession={node.metadata?.forceNewWebSession}
+                                            disabled={isRunning}
+                                            compact
+                                            fixedZoom={large ? 1 : undefined}
+                                            onChange={(next) => applyImageConfig(buildWebImageMetadataPatch(next, node.metadata?.imageAspectRatio ?? "auto", node.metadata?.imageResolution ?? "1k"))}
+                                        />
+                                    ) : (
+                                        <CanvasImageSettingsPopover
+                                            config={config}
+                                            placement="topLeft"
+                                            buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3"
+                                            onConfigChange={(key, value) => applyImageConfig(key === "count" ? { count: Number(value) || 1 } : key === "size" ? { size: value, imageResolution: inferMediaScale(value) } : { [key]: value })}
+                                            onMissingConfig={() => openConfigDialog(true)}
+                                            onOpenChange={onImageSettingsOpenChange}
+                                        />
+                                    )}
+                                </>
+                            );
+                        })()
                     ) : mode === "audio" ? (
                         <>
                             <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="audio" onMissingConfig={() => openConfigDialog(true)} className="!h-9 !rounded-xl !text-xs max-w-[190px]" />
                             <CanvasAudioSettingsPopover config={config} buttonClassName="!h-10 !max-w-[170px] !justify-start !rounded-full !px-3" onConfigChange={(key, value) => onConfigChange(node.id, audioConfigPatch(key, value))} />
                         </>
                     ) : (
-                        <>
-                            <ModelPicker groupByChannel="list" menuZoom={large ? 1 : undefined} config={config} value={config.model} onChange={(model) => onConfigChange(node.id, { model })} capability="text" onMissingConfig={() => openConfigDialog(true)} className="!h-9 !rounded-xl !text-xs max-w-[190px]" />
-                            <CanvasTextSettingsPopover config={config} count={node.metadata?.textCount || 1} onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })} onCountChange={(textCount) => onConfigChange(node.id, { textCount })} />
-                        </>
+                        (() => {
+                            const webTextMeta = getWebModelMeta(config.model);
+                            return (
+                                <>
+                                    <ModelPicker
+                                        groupByChannel="list"
+                                        menuZoom={large ? 1 : undefined}
+                                        config={config}
+                                        value={config.model}
+                                        onChange={(model) => onConfigChange(node.id, isWebChannelModel(model) ? defaultWebNodeMetadataPatch(model) : { model })}
+                                        capability="text"
+                                        onMissingConfig={() => openConfigDialog(true)}
+                                        className="!h-9 !rounded-xl !text-xs max-w-[190px]"
+                                    />
+                                    {webTextMeta?.capability === "text" ? (
+                                        <WebChannelChatControls
+                                            meta={webTextMeta}
+                                            deepThinking={node.metadata?.deepThinking}
+                                            smartSearch={node.metadata?.smartSearch}
+                                            answerMode={node.metadata?.answerMode}
+                                            thinkingLevel={node.metadata?.reasoningEffort}
+                                            forceNewWebSession={node.metadata?.forceNewWebSession}
+                                            disabled={isRunning}
+                                            fixedZoom={large ? 1 : undefined}
+                                            onChange={(patch) => onConfigChange(node.id, patch)}
+                                        />
+                                    ) : (
+                                        <CanvasTextSettingsPopover
+                                            config={config}
+                                            count={node.metadata?.textCount || 1}
+                                            onConfigChange={(_, value) => onConfigChange(node.id, { reasoningEffort: value })}
+                                            onCountChange={(textCount) => onConfigChange(node.id, { textCount })}
+                                        />
+                                    )}
+                                </>
+                            );
+                        })()
                     )}
                 </div>
                 <Button
@@ -229,14 +280,6 @@ export function CanvasNodePromptPanel({ node, nodes, isRunning, onPromptChange, 
 
 function defaultMode(type: CanvasNodeData["type"]): CanvasNodeGenerationMode {
     return type === CanvasNodeType.Text ? "text" : type === CanvasNodeType.Video ? "video" : type === CanvasNodeType.Audio ? "audio" : "image";
-}
-
-function videoConfigPatch(key: keyof AiConfig, value: string) {
-    if (key === "videoSeconds") return { seconds: value };
-    if (key === "videoGenerateAudio") return { generateAudio: value };
-    if (key === "videoWatermark") return { watermark: value };
-    if (key === "videoMode") return { videoMode: value };
-    return { [key]: value };
 }
 
 function audioConfigPatch(key: CanvasAudioSettingKey, value: string) {

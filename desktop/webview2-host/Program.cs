@@ -64,6 +64,7 @@ namespace BlinkFlowWebView2Host
         public bool CanGoBack;
         public bool CanGoForward;
         public double ZoomFactor = 1.0;
+        public int ActiveTasks;
     }
 
     sealed class PendingDownload
@@ -213,6 +214,7 @@ namespace BlinkFlowWebView2Host
                 { "canGoBack", tab.CanGoBack },
                 { "canGoForward", tab.CanGoForward },
                 { "zoomFactor", tab.ZoomFactor },
+                { "activeTasks", tab.ActiveTasks },
                 { "visible", _layoutVisible && string.Equals(_activeTabId, tab.TabId, StringComparison.Ordinal) }
             };
         }
@@ -333,9 +335,97 @@ namespace BlinkFlowWebView2Host
             return false;
         }
 
+        private static string ResolveStorageProfileKey(string raw)
+        {
+            string safe = SanitizeProfileKey(raw);
+            if (safe == "default" || safe.EndsWith("-default", StringComparison.Ordinal))
+            {
+                return "default";
+            }
+            return safe;
+        }
+
+        private bool _defaultCookiesMigrated;
+        private Task _defaultCookiesMigrationTask;
+
+        private async Task MigrateLegacyDefaultCookiesIfNeededAsync(CoreWebView2 targetCore)
+        {
+            if (_defaultCookiesMigrated || targetCore == null) return;
+            if (_defaultCookiesMigrationTask != null)
+            {
+                await _defaultCookiesMigrationTask;
+                return;
+            }
+            _defaultCookiesMigrationTask = MigrateLegacyDefaultCookiesCoreAsync(targetCore.CookieManager);
+            await _defaultCookiesMigrationTask;
+        }
+
+        private async Task MigrateLegacyDefaultCookiesCoreAsync(CoreWebView2CookieManager targetCm)
+        {
+            try
+            {
+                string[] dirs = Directory.GetDirectories(_webBrowserRoot, "wv2-*-default");
+                foreach (string legacyDir in dirs)
+                {
+                    string marker = Path.Combine(legacyDir, ".migrated-to-default");
+                    string ebWebView = Path.Combine(legacyDir, "EBWebView");
+                    if (File.Exists(marker) || !Directory.Exists(ebWebView)) continue;
+
+                    WebView2 probeWv = null;
+                    try
+                    {
+                        CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions("--disable-quic");
+                        CoreWebView2Environment legacyEnv = await CoreWebView2Environment.CreateAsync(null, legacyDir, opts);
+                        probeWv = new WebView2();
+                        probeWv.Bounds = new Rectangle(0, 0, 80, 80);
+                        probeWv.Visible = false;
+                        Controls.Add(probeWv);
+                        await probeWv.EnsureCoreWebView2Async(legacyEnv);
+                        IList<CoreWebView2Cookie> oldCookies = await probeWv.CoreWebView2.CookieManager.GetCookiesAsync("");
+                        if (oldCookies != null)
+                        {
+                            for (int i = 0; i < oldCookies.Count; i++)
+                            {
+                                CoreWebView2Cookie c = oldCookies[i];
+                                if (string.IsNullOrEmpty(c.Name) || string.IsNullOrEmpty(c.Domain)) continue;
+                                try
+                                {
+                                    CoreWebView2Cookie clone = targetCm.CreateCookie(c.Name, c.Value ?? "", c.Domain, string.IsNullOrEmpty(c.Path) ? "/" : c.Path);
+                                    clone.IsHttpOnly = c.IsHttpOnly;
+                                    clone.IsSecure = c.IsSecure;
+                                    clone.SameSite = c.SameSite;
+                                    if (!c.IsSession && c.Expires > DateTime.UtcNow)
+                                    {
+                                        clone.Expires = c.Expires;
+                                    }
+                                    targetCm.AddOrUpdateCookie(clone);
+                                }
+                                catch { }
+                            }
+                        }
+                        try { File.WriteAllText(marker, "ok"); } catch { }
+                    }
+                    catch { }
+                    finally
+                    {
+                        if (probeWv != null)
+                        {
+                            try { Controls.Remove(probeWv); } catch { }
+                            try { probeWv.Dispose(); } catch { }
+                        }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                _defaultCookiesMigrated = true;
+            }
+        }
+
         private Task<CoreWebView2Environment> GetOrCreateEnvAsync(string profileKey)
         {
-            string safe = SanitizeProfileKey(profileKey);
+            string safe = ResolveStorageProfileKey(profileKey);
             Task<CoreWebView2Environment> existing;
             if (_envTasks.TryGetValue(safe, out existing)) return existing;
 
@@ -347,12 +437,36 @@ namespace BlinkFlowWebView2Host
             return task;
         }
 
+        private TabState FirstActiveTaskTab()
+        {
+            TabState activeTab = null;
+            if (!string.IsNullOrEmpty(_activeTabId))
+            {
+                TabState current;
+                if (_tabs.TryGetValue(_activeTabId, out current) && current.ActiveTasks > 0 && current.Control != null && !current.Control.IsDisposed)
+                {
+                    return current;
+                }
+            }
+            foreach (KeyValuePair<string, TabState> kv in _tabs)
+            {
+                if (kv.Value.ActiveTasks > 0 && kv.Value.Control != null && !kv.Value.Control.IsDisposed)
+                {
+                    activeTab = kv.Value;
+                    break;
+                }
+            }
+            return activeTab;
+        }
+
         private void SyncLayout()
         {
             int w = Math.Max(80, _layoutBounds.Width);
             int h = Math.Max(80, _layoutBounds.Height);
             int x = _layoutBounds.X;
             int y = _layoutBounds.Y;
+            TabState parkedTab = _layoutVisible ? null : FirstActiveTaskTab();
+            bool parked = parkedTab != null;
 
             if (_layoutVisible && !string.IsNullOrEmpty(_activeTabId) && _tabs.ContainsKey(_activeTabId))
             {
@@ -361,6 +475,18 @@ namespace BlinkFlowWebView2Host
                     NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, _parentHwnd);
                 }
                 NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOP, x, y, w, h, NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNA);
+            }
+            else if (parked)
+            {
+                if (_parentHwnd != IntPtr.Zero)
+                {
+                    NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, _parentHwnd);
+                }
+                // Offscreen keep-alive parking (matches desktop browser_view_placement):
+                // Real compositor surface stays live at 1280x800 without stealing focus or obscuring UI,
+                // so CDP mouse, drag-drop, hover buttons, and file-chooser interception work while panel is closed.
+                NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOP, -1281, 0, 1280, 800, NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
                 NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNA);
             }
             else
@@ -372,16 +498,23 @@ namespace BlinkFlowWebView2Host
             {
                 TabState tab = kv.Value;
                 if (tab.Control == null || tab.Control.IsDisposed) continue;
-                bool active = string.Equals(tab.TabId, _activeTabId, StringComparison.Ordinal);
+                bool active = _layoutVisible
+                    ? string.Equals(tab.TabId, _activeTabId, StringComparison.Ordinal)
+                    : (parked && tab == parkedTab);
                 if (_layoutVisible)
                 {
                     tab.Control.Bounds = new Rectangle(0, 0, w, h);
                     tab.Control.Visible = active;
                     if (active) tab.Control.BringToFront();
                 }
+                else if (parked)
+                {
+                    tab.Control.Bounds = new Rectangle(0, 0, 1280, 800);
+                    tab.Control.Visible = active;
+                    if (active) tab.Control.BringToFront();
+                }
                 else
                 {
-                    // Keep non-zero bounds inside the hidden popup so keep-alive SPAs keep valid layout rects.
                     tab.Control.Bounds = new Rectangle(0, 0, Math.Max(1024, w), Math.Max(720, h));
                     tab.Control.Visible = true;
                 }
@@ -425,6 +558,10 @@ namespace BlinkFlowWebView2Host
                 try
                 {
                     await wv.EnsureCoreWebView2Async(env);
+                    if (string.Equals(ResolveStorageProfileKey(profileKey), "default", StringComparison.Ordinal))
+                    {
+                        await MigrateLegacyDefaultCookiesIfNeededAsync(wv.CoreWebView2);
+                    }
                     WireTabEvents(tab);
                     tab.Ready = true;
                     tcs.TrySetResult(true);
@@ -496,6 +633,42 @@ namespace BlinkFlowWebView2Host
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
             core.Settings.IsZoomControlEnabled = true;
+
+            if (string.Equals(tab.SiteId, "yuanbao", StringComparison.OrdinalIgnoreCase)
+                || (tab.LastUrl ?? "").IndexOf("yuanbao.tencent.com", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                try
+                {
+                    core.Settings.UserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36";
+                    core.AddWebResourceRequestedFilter("https://yuanbao.tencent.com/*", CoreWebView2WebResourceContext.All);
+                    core.WebResourceRequested += delegate (object sender, CoreWebView2WebResourceRequestedEventArgs args)
+                    {
+                        try
+                        {
+                            if (args == null || args.Request == null || args.Request.Headers == null) return;
+                            CoreWebView2HttpRequestHeaders headers = args.Request.Headers;
+                            string inst = "";
+                            try { inst = headers.GetHeader("X-Instance-ID") ?? ""; } catch { }
+                            inst = inst.Trim();
+                            if (inst == "1" || inst == "2") headers.SetHeader("X-Instance-ID", "5");
+                            string uri = args.Request.Uri ?? "";
+                            if (uri.IndexOf("/api/", StringComparison.OrdinalIgnoreCase) >= 0)
+                            {
+                                string appVer = "";
+                                try { appVer = headers.GetHeader("X-AppVersion") ?? ""; } catch { }
+                                if (string.IsNullOrWhiteSpace(appVer))
+                                {
+                                    string webVer = "";
+                                    try { webVer = headers.GetHeader("X-WebVersion") ?? ""; } catch { }
+                                    headers.SetHeader("X-AppVersion", string.IsNullOrWhiteSpace(webVer) ? "2.95.1" : webVer.Trim());
+                                }
+                            }
+                        }
+                        catch { }
+                    };
+                }
+                catch { }
+            }
 
             // Capture rendered image responses directly from WebView2's own network stack
             // (eliminates CORS / cookie-domain / signed-URL failures on Gemini, ChatGPT, Flow, Grok, Doubao, Yuanbao).
@@ -750,12 +923,110 @@ namespace BlinkFlowWebView2Host
             return null;
         }
 
+        private static bool TryGetKeySpec(string rawKey, out string key, out string code, out int vk, out string charText)
+        {
+            key = "";
+            code = "";
+            vk = 0;
+            charText = null;
+            if (rawKey == "Enter") { key = "Enter"; code = "Enter"; vk = 13; charText = "\r"; return true; }
+            if (rawKey == "Escape") { key = "Escape"; code = "Escape"; vk = 27; return true; }
+            if (rawKey == "Backspace") { key = "Backspace"; code = "Backspace"; vk = 8; return true; }
+            if (rawKey == "Tab") { key = "Tab"; code = "Tab"; vk = 9; return true; }
+            if (rawKey == "Delete") { key = "Delete"; code = "Delete"; vk = 46; return true; }
+            if (rawKey == "ArrowDown") { key = "ArrowDown"; code = "ArrowDown"; vk = 40; return true; }
+            if (rawKey == "ArrowUp") { key = "ArrowUp"; code = "ArrowUp"; vk = 38; return true; }
+            if (rawKey == "ArrowLeft") { key = "ArrowLeft"; code = "ArrowLeft"; vk = 37; return true; }
+            if (rawKey == "ArrowRight") { key = "ArrowRight"; code = "ArrowRight"; vk = 39; return true; }
+            if (rawKey == "a" || rawKey == "A") { key = "a"; code = "KeyA"; vk = 65; charText = "a"; return true; }
+            return false;
+        }
+
+        private async Task DispatchKeyAsync(CoreWebView2 core, string rawKey, int modifiers)
+        {
+            string key;
+            string code;
+            int vk;
+            string charText;
+            if (!TryGetKeySpec(rawKey, out key, out code, out vk, out charText))
+            {
+                key = string.IsNullOrEmpty(rawKey) ? "Enter" : rawKey;
+                code = key;
+                vk = key == "Enter" ? 13 : 0;
+                charText = key == "Enter" ? "\r" : null;
+            }
+            Dictionary<string, object> down = new Dictionary<string, object>
+            {
+                { "type", "rawKeyDown" },
+                { "key", key },
+                { "code", code },
+                { "windowsVirtualKeyCode", vk },
+                { "nativeVirtualKeyCode", vk },
+                { "modifiers", modifiers }
+            };
+            if (key == "a" && (modifiers & 2) != 0)
+            {
+                down["commands"] = new string[] { "selectAll" };
+            }
+            await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", _json.Serialize(down));
+            if (!string.IsNullOrEmpty(charText) && modifiers == 0)
+            {
+                await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", _json.Serialize(new Dictionary<string, object>
+                {
+                    { "type", "char" },
+                    { "key", key },
+                    { "code", code },
+                    { "text", charText },
+                    { "unmodifiedText", charText },
+                    { "modifiers", 0 }
+                }));
+            }
+            await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", _json.Serialize(new Dictionary<string, object>
+            {
+                { "type", "keyUp" },
+                { "key", key },
+                { "code", code },
+                { "windowsVirtualKeyCode", vk },
+                { "nativeVirtualKeyCode", vk },
+                { "modifiers", modifiers }
+            }));
+        }
+
+        private List<string> ParseFileList(Dictionary<string, object> p)
+        {
+            object filesObj;
+            if (!p.TryGetValue("files", out filesObj)) throw new Exception("缺少待上传文件路径");
+            System.Collections.ArrayList arr = filesObj as System.Collections.ArrayList;
+            List<string> files = new List<string>();
+            if (arr != null)
+            {
+                for (int i = 0; i < arr.Count; i++)
+                {
+                    string f = Convert.ToString(arr[i]);
+                    if (!string.IsNullOrEmpty(f)) files.Add(f);
+                }
+            }
+            if (files.Count == 0) throw new Exception("缺少待上传文件路径");
+            return files;
+        }
+
         private async Task<object> HandleCdpInputAsync(Dictionary<string, object> p)
         {
             string tabId = GetString(p, "tabId", "");
             string action = GetString(p, "action", "");
             TabState tab = await RequireTabReadyAsync(tabId);
             CoreWebView2 core = tab.Control.CoreWebView2;
+
+            if (action == "move")
+            {
+                int x = GetInt(p, "x", 0);
+                int y = GetInt(p, "y", 0);
+                await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
+                {
+                    { "type", "mouseMoved" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }
+                }));
+                return new Dictionary<string, object> { { "ok", true } };
+            }
 
             if (action == "click")
             {
@@ -765,15 +1036,17 @@ namespace BlinkFlowWebView2Host
                 int clickCount = Math.Max(1, GetInt(p, "clickCount", 1));
                 await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
                 {
-                    { "type", "mouseMoved" }, { "x", x }, { "y", y }, { "button", button }, { "clickCount", 0 }
+                    { "type", "mouseMoved" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }
                 }));
+                await Task.Delay(40);
                 await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
                 {
-                    { "type", "mousePressed" }, { "x", x }, { "y", y }, { "button", button }, { "clickCount", clickCount }
+                    { "type", "mousePressed" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }, { "button", button }, { "buttons", 1 }, { "clickCount", clickCount }
                 }));
+                await Task.Delay(55);
                 await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
                 {
-                    { "type", "mouseReleased" }, { "x", x }, { "y", y }, { "button", button }, { "clickCount", clickCount }
+                    { "type", "mouseReleased" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }, { "button", button }, { "buttons", 0 }, { "clickCount", clickCount }
                 }));
                 return new Dictionary<string, object> { { "ok", true } };
             }
@@ -791,48 +1064,64 @@ namespace BlinkFlowWebView2Host
             if (action == "key")
             {
                 string key = GetString(p, "key", "Enter");
-                string code = GetString(p, "code", key);
-                int keyCode = GetInt(p, "keyCode", key == "Enter" ? 13 : 0);
                 int modifiers = GetInt(p, "modifiers", 0);
-                await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", _json.Serialize(new Dictionary<string, object>
-                {
-                    { "type", "keyDown" },
-                    { "key", key },
-                    { "code", code },
-                    { "windowsVirtualKeyCode", keyCode },
-                    { "nativeVirtualKeyCode", keyCode },
-                    { "modifiers", modifiers },
-                    { "text", key == "Enter" ? "\r" : "" }
-                }));
-                await core.CallDevToolsProtocolMethodAsync("Input.dispatchKeyEvent", _json.Serialize(new Dictionary<string, object>
-                {
-                    { "type", "keyUp" },
-                    { "key", key },
-                    { "code", code },
-                    { "windowsVirtualKeyCode", keyCode },
-                    { "nativeVirtualKeyCode", keyCode },
-                    { "modifiers", modifiers }
-                }));
+                await DispatchKeyAsync(core, key, modifiers);
+                return new Dictionary<string, object> { { "ok", true } };
+            }
+
+            if (action == "clear")
+            {
+                await DispatchKeyAsync(core, "a", 2);
+                await Task.Delay(30);
+                await DispatchKeyAsync(core, "Backspace", 0);
                 return new Dictionary<string, object> { { "ok", true } };
             }
 
             if (action == "set-files")
             {
                 string selector = GetString(p, "selector", "");
-                object filesObj;
-                if (!p.TryGetValue("files", out filesObj)) throw new Exception("缺少待上传文件路径");
-                System.Collections.ArrayList arr = filesObj as System.Collections.ArrayList;
-                List<string> files = new List<string>();
-                if (arr != null)
+                string targetExpr = GetString(p, "targetExpr", "");
+                List<string> files = ParseFileList(p);
+
+                // DOM.setFileInputFiles already emits input and change; dispatching them again re-uploads the batch.
+                await core.CallDevToolsProtocolMethodAsync("DOM.enable", "{}");
+                string objectId = "";
+                string evalExpr = !string.IsNullOrEmpty(targetExpr)
+                    ? targetExpr
+                    : ("(() => { const list = Array.from(document.querySelectorAll(" + _json.Serialize(selector) + ")); if (!list.length) return null; return list.find((el) => /image|video|\\*/i.test(el.getAttribute('accept') || '')) || list[list.length - 1]; })()");
+                if (!string.IsNullOrEmpty(evalExpr))
                 {
-                    for (int i = 0; i < arr.Count; i++)
+                    string evalRaw = await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate", _json.Serialize(new Dictionary<string, object>
                     {
-                        string f = Convert.ToString(arr[i]);
-                        if (!string.IsNullOrEmpty(f)) files.Add(f);
+                        { "expression", evalExpr },
+                        { "returnByValue", false }
+                    }));
+                    Dictionary<string, object> evalDict = _json.Deserialize<Dictionary<string, object>>(evalRaw);
+                    Dictionary<string, object> resDict = evalDict != null && evalDict.ContainsKey("result") ? evalDict["result"] as Dictionary<string, object> : null;
+                    if (resDict != null && Convert.ToString(resDict.ContainsKey("subtype") ? resDict["subtype"] : "") == "node" && resDict.ContainsKey("objectId"))
+                    {
+                        objectId = Convert.ToString(resDict["objectId"]);
                     }
                 }
-                if (files.Count == 0) throw new Exception("缺少待上传文件路径");
 
+                if (!string.IsNullOrEmpty(objectId))
+                {
+                    Exception setErr = null;
+                    try
+                    {
+                        await core.CallDevToolsProtocolMethodAsync("DOM.setFileInputFiles", _json.Serialize(new Dictionary<string, object>
+                        {
+                            { "objectId", objectId },
+                            { "files", files }
+                        }));
+                    }
+                    catch (Exception ex) { setErr = ex; }
+                    try { await core.CallDevToolsProtocolMethodAsync("Runtime.releaseObject", _json.Serialize(new Dictionary<string, object> { { "objectId", objectId } })); } catch { }
+                    if (setErr != null) throw setErr;
+                    return new Dictionary<string, object> { { "ok", true }, { "count", files.Count } };
+                }
+
+                if (string.IsNullOrEmpty(selector)) throw new Exception("页面没有给出要上传的文件输入框");
                 string docRaw = await core.CallDevToolsProtocolMethodAsync("DOM.getDocument", "{\"depth\":-1,\"pierce\":true}");
                 Dictionary<string, object> doc = _json.Deserialize<Dictionary<string, object>>(docRaw);
                 Dictionary<string, object> root = doc["root"] as Dictionary<string, object>;
@@ -851,15 +1140,95 @@ namespace BlinkFlowWebView2Host
                     { "nodeId", nodeId },
                     { "files", files }
                 }));
+                return new Dictionary<string, object> { { "ok", true }, { "count", files.Count } };
+            }
+
+            if (action == "choose-files")
+            {
+                int x = GetInt(p, "x", 0);
+                int y = GetInt(p, "y", 0);
+                List<string> files = ParseFileList(p);
+                TaskCompletionSource<int> tcs = new TaskCompletionSource<int>();
+                CoreWebView2DevToolsProtocolEventReceiver receiver = core.GetDevToolsProtocolEventReceiver("Page.fileChooserOpened");
+                EventHandler<CoreWebView2DevToolsProtocolEventReceivedEventArgs> handler = delegate (object sender, CoreWebView2DevToolsProtocolEventReceivedEventArgs args)
+                {
+                    try
+                    {
+                        if (args != null && !string.IsNullOrEmpty(args.ParameterObjectAsJson))
+                        {
+                            Dictionary<string, object> ev = _json.Deserialize<Dictionary<string, object>>(args.ParameterObjectAsJson);
+                            if (ev != null && ev.ContainsKey("backendNodeId"))
+                            {
+                                tcs.TrySetResult(Convert.ToInt32(ev["backendNodeId"]));
+                                return;
+                            }
+                        }
+                    }
+                    catch { }
+                    tcs.TrySetResult(0);
+                };
+                receiver.DevToolsProtocolEventReceived += handler;
+                Exception chooserErr = null;
+                Dictionary<string, object> chooserRes = null;
                 try
                 {
-                    await core.CallDevToolsProtocolMethodAsync("Runtime.evaluate", _json.Serialize(new Dictionary<string, object>
+                    await core.CallDevToolsProtocolMethodAsync("Page.enable", "{}");
+                    await core.CallDevToolsProtocolMethodAsync("Page.setInterceptFileChooserDialog", "{\"enabled\":true}");
+                    await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
                     {
-                        { "expression", "(() => { const el = document.querySelector(" + _json.Serialize(selector) + "); if (el) { el.dispatchEvent(new Event('input', { bubbles: true })); el.dispatchEvent(new Event('change', { bubbles: true })); } })()" },
-                        { "returnByValue", true }
+                        { "type", "mouseMoved" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }
                     }));
+                    await Task.Delay(30);
+                    await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
+                    {
+                        { "type", "mousePressed" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }, { "button", "left" }, { "buttons", 1 }, { "clickCount", 1 }
+                    }));
+                    await Task.Delay(45);
+                    await core.CallDevToolsProtocolMethodAsync("Input.dispatchMouseEvent", _json.Serialize(new Dictionary<string, object>
+                    {
+                        { "type", "mouseReleased" }, { "x", x }, { "y", y }, { "modifiers", 0 }, { "pointerType", "mouse" }, { "button", "left" }, { "buttons", 0 }, { "clickCount", 1 }
+                    }));
+                    Task finished = await Task.WhenAny(tcs.Task, Task.Delay(4000));
+                    if (finished != tcs.Task) throw new Exception("上传按钮未打开文件选择器");
+                    int backendNodeId = await tcs.Task;
+                    if (backendNodeId <= 0) throw new Exception("上传入口未返回文件输入框");
+                    await core.CallDevToolsProtocolMethodAsync("DOM.setFileInputFiles", _json.Serialize(new Dictionary<string, object>
+                    {
+                        { "backendNodeId", backendNodeId },
+                        { "files", files }
+                    }));
+                    chooserRes = new Dictionary<string, object> { { "ok", true }, { "count", files.Count } };
                 }
-                catch { }
+                catch (Exception ex) { chooserErr = ex; }
+                try { await core.CallDevToolsProtocolMethodAsync("Page.setInterceptFileChooserDialog", "{\"enabled\":false}"); } catch { }
+                try { receiver.DevToolsProtocolEventReceived -= handler; } catch { }
+                if (chooserErr != null) throw chooserErr;
+                return chooserRes;
+            }
+
+            if (action == "drop-files")
+            {
+                int x = GetInt(p, "x", 0);
+                int y = GetInt(p, "y", 0);
+                List<string> files = ParseFileList(p);
+                Dictionary<string, object> dragData = new Dictionary<string, object>
+                {
+                    { "items", new object[0] },
+                    { "files", files },
+                    { "dragOperationsMask", 1 }
+                };
+                string[] events = new string[] { "dragEnter", "dragOver", "drop" };
+                for (int i = 0; i < events.Length; i++)
+                {
+                    await core.CallDevToolsProtocolMethodAsync("Input.dispatchDragEvent", _json.Serialize(new Dictionary<string, object>
+                    {
+                        { "type", events[i] },
+                        { "x", x },
+                        { "y", y },
+                        { "data", dragData }
+                    }));
+                    if (i < events.Length - 1) await Task.Delay(25);
+                }
                 return new Dictionary<string, object> { { "ok", true }, { "count", files.Count } };
             }
 
@@ -886,12 +1255,12 @@ namespace BlinkFlowWebView2Host
 
         private async Task<CoreWebView2CookieManager> GetCookieManagerForProfileAsync(string profileKey, bool allowLazyProbe)
         {
-            string safe = SanitizeProfileKey(profileKey);
+            string safe = ResolveStorageProfileKey(profileKey);
             foreach (KeyValuePair<string, TabState> kv in _tabs)
             {
                 TabState t = kv.Value;
                 if (t.Ready && t.Control != null && !t.Control.IsDisposed && t.Control.CoreWebView2 != null
-                    && string.Equals(t.ProfileKey, safe, StringComparison.Ordinal))
+                    && string.Equals(ResolveStorageProfileKey(t.ProfileKey), safe, StringComparison.Ordinal))
                 {
                     return t.Control.CoreWebView2.CookieManager;
                 }
@@ -903,7 +1272,9 @@ namespace BlinkFlowWebView2Host
             }
             if (!allowLazyProbe) return null;
             string existingDir = Path.Combine(_webBrowserRoot, "wv2-" + safe, "EBWebView");
-            if (!Directory.Exists(existingDir)) return null;
+            bool hasLegacyDefault = string.Equals(safe, "default", StringComparison.Ordinal)
+                && Directory.GetDirectories(_webBrowserRoot, "wv2-*-default").Length > 0;
+            if (!Directory.Exists(existingDir) && !hasLegacyDefault) return null;
 
             CoreWebView2Environment env = await GetOrCreateEnvAsync(safe);
             WebView2 wv = new WebView2();
@@ -911,6 +1282,10 @@ namespace BlinkFlowWebView2Host
             wv.Visible = false;
             Controls.Add(wv);
             await wv.EnsureCoreWebView2Async(env);
+            if (string.Equals(safe, "default", StringComparison.Ordinal))
+            {
+                await MigrateLegacyDefaultCookiesIfNeededAsync(wv.CoreWebView2);
+            }
             _cookieProbes[safe] = wv;
             return wv.CoreWebView2.CookieManager;
         }
@@ -1204,9 +1579,26 @@ namespace BlinkFlowWebView2Host
                     if (action == "back" && core.CanGoBack) core.GoBack();
                     else if (action == "forward" && core.CanGoForward) core.GoForward();
                     else if (action == "reload") core.Reload();
+                    else if (action == "reload-hard") await core.CallDevToolsProtocolMethodAsync("Page.reload", "{\"ignoreCache\":true}");
                     else if (action == "stop") core.Stop();
                     else if (action == "focus") tab.Control.Focus();
                     result = SnapshotTab(tab);
+                }
+                else if (method == "setTaskActive")
+                {
+                    string tabId = GetString(p, "tabId", "");
+                    bool active = GetBool(p, "active", false);
+                    TabState tab;
+                    if (_tabs.TryGetValue(tabId, out tab) && tab.Control != null && !tab.Control.IsDisposed)
+                    {
+                        tab.ActiveTasks = Math.Max(0, tab.ActiveTasks + (active ? 1 : -1));
+                        SyncLayout();
+                        result = new Dictionary<string, object> { { "ok", true }, { "activeTasks", tab.ActiveTasks } };
+                    }
+                    else
+                    {
+                        result = new Dictionary<string, object> { { "ok", false }, { "activeTasks", 0 } };
+                    }
                 }
                 else if (method == "setZoom")
                 {

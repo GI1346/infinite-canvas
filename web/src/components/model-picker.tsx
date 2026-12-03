@@ -26,7 +26,12 @@ import {
     type ModelCapability,
 } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import { getActiveAccount, isWebSiteLoggedIn, useWebChannelStore } from "@/stores/use-web-channel-store";
+import {
+    getActiveAccount,
+    isWebSiteLoggedIn,
+    selectDefaultAccountForSite,
+    useWebChannelStore,
+} from "@/stores/use-web-channel-store";
 
 const modelMenuMotion =
     "origin-(--radix-popover-content-transform-origin) motion-safe:duration-150 motion-safe:ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-98 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0 motion-safe:data-[state=closed]:duration-100 data-[state=closed]:pointer-events-none";
@@ -339,11 +344,16 @@ export function ModelPicker({
                 );
         }
         if (activeWebSite) {
+            const activeAcc =
+                selectDefaultAccountForSite(activeWebSite.id, webSitesState[activeWebSite.id]) ||
+                getActiveAccount(webSitesState[activeWebSite.id]);
+            const isMember = activeAcc?.isMember === true;
             return getWebModelsBySite(activeWebSite.id, capability)
                 .map((m) => ({
                     id: m.encodedId,
                     name: m.name,
                     subtitle: m.subtitle,
+                    badge: m.requiresUpgrade && !isMember ? (m.upgradeBadge || "需升级") : undefined,
                     iconKind: "web" as const,
                     siteIcon: activeWebSite.icon,
                     invertInDark: activeWebSite.invertInDark,
@@ -357,7 +367,7 @@ export function ModelPicker({
                 );
         }
         return [];
-    }, [activeApiChannel, activeWebSite, capability, config, searchLower]);
+    }, [activeApiChannel, activeWebSite, capability, config, searchLower, webSitesState]);
 
     const activeSourceTitle = activeApiChannel?.name || activeWebSite?.shortName || "模型";
     const isListStyle = groupByChannel === "list";
@@ -365,7 +375,10 @@ export function ModelPicker({
 
     const currentWebDecoded = decodeWebChannelModel(current);
     const currentWebSite = currentWebDecoded ? getWebSiteMeta(currentWebDecoded.siteId) : undefined;
-    const currentWebAcc = currentWebDecoded ? getActiveAccount(webSitesState[currentWebDecoded.siteId]) : undefined;
+    const currentWebAcc = currentWebDecoded
+        ? selectDefaultAccountForSite(currentWebDecoded.siteId, webSitesState[currentWebDecoded.siteId]) ||
+          getActiveAccount(webSitesState[currentWebDecoded.siteId])
+        : undefined;
     const selectedApiChannelIdx = !currentWebSite
         ? config.channels.findIndex((channel) => channel.id === decodeChannelModel(current)?.channelId)
         : -1;
@@ -668,7 +681,17 @@ export function ModelPicker({
                                                 />
                                             )}
                                             <div className="min-w-0 flex-1">
-                                                <div className="truncate text-xs font-semibold">{item.name}</div>
+                                                <div className="flex items-center gap-1.5">
+                                                    <span className="truncate text-xs font-semibold">{item.name}</span>
+                                                    {"badge" in item && item.badge && (
+                                                        <span
+                                                            data-upgrade-badge
+                                                            className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-300"
+                                                        >
+                                                            {item.badge}
+                                                        </span>
+                                                    )}
+                                                </div>
                                                 <div className="mt-0.5 truncate text-[11px] opacity-55">
                                                     {item.subtitle}
                                                 </div>

@@ -298,6 +298,7 @@ const MODEL_VIDEO_RESOLUTION_TIERS: Record<string, readonly string[]> = {
 };
 
 export function formatVideoResolutionLabel(value: string) {
+    if (value.trim().toLowerCase() === "270p-gif") return "270p GIF";
     const parsed = parseVideoResolution(value);
     if (parsed === "2160") return "4K";
     if (parsed === "1440") return "2K";
@@ -341,12 +342,18 @@ export function videoResolutionStopsForModel(modelName: string | undefined, apiF
 
 export function clampVideoResolutionToStops(value: string | undefined, stops: readonly VideoResolutionStop[]): string {
     if (!stops.length) return parseVideoResolution(value);
+    const rawLower = String(value || "").trim().toLowerCase();
+    if (rawLower === "270p-gif" && stops.some((item) => item.value === "270p-gif")) {
+        return "270p-gif";
+    }
     const parsed = parseVideoResolution(value);
     if (stops.some((item) => item.value === parsed)) return parsed;
+    const numericStops = stops.filter((item) => /^\d+$/.test(item.value));
+    const pool = numericStops.length ? numericStops : stops;
     const target = Number(parsed) || 720;
-    let best = stops[0];
+    let best = pool[0];
     let bestDiff = Infinity;
-    for (const stop of stops) {
+    for (const stop of pool) {
         const diff = Math.abs((Number(stop.value) || 720) - target);
         if (diff < bestDiff) {
             bestDiff = diff;

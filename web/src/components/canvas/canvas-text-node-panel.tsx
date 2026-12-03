@@ -7,16 +7,18 @@ import { reasoningEffortLabel } from "@/components/text-settings-panel";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { orderReferenceNodes } from "@/lib/canvas/canvas-resource-references";
 import { useAssetStore, type TextAsset } from "@/stores/use-asset-store";
-import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import type { PromptToolAction } from "@/services/web-channels/prompts";
+import { TextPresetToolBar, WebChannelChatControls, defaultWebNodeMetadataPatch } from "./web-channel-param-controls";
 import { resolveModelForCapability, useConfigStore, useEffectiveConfig, type ReasoningEffort } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { stopWorkflowControlDrag } from "./workflow-node-interactions";
-import { CapsuleSlider } from "./canvas-capsule-slider";
 import { CanvasConfigComposer, type ConfigComposerHandle } from "./canvas-config-composer";
 import { ParameterMenu } from "./canvas-config-node-panel";
+import { OptionGridPicker, buildCountGridItems } from "./canvas-option-grid-picker";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 import { CanvasGenerationEditorModal } from "./canvas-generation-editor-modal";
-import { flattenGenerationInputs, type NodeGenerationInput } from "./canvas-node-generation";
+import { textNodeDraft, flattenGenerationInputs, type NodeGenerationInput } from "./canvas-node-generation";
 import type { CanvasNodeData, CanvasNodeMetadata } from "@/types/canvas";
 import type { GalleryImage } from "@/pages/gallery/gallery-data";
 
@@ -28,6 +30,7 @@ type Props = {
     isRunning: boolean;
     onConfigChange: (nodeId: string, patch: Partial<CanvasNodeMetadata>) => void;
     onGenerate: (nodeId: string, fromExpanded?: boolean) => void;
+    onRunPresetTool?: (nodeId: string, action: PromptToolAction) => void;
     onStop: (nodeId: string) => void;
     onDisconnectReference: (fromNodeId: string, toNodeId: string) => void;
     onStartReferenceSelection: (nodeId: string) => void;
@@ -51,6 +54,7 @@ export function CanvasTextNodePanel({
     isRunning,
     onConfigChange,
     onGenerate,
+    onRunPresetTool,
     onStop,
     onDisconnectReference,
     onStartReferenceSelection,
@@ -70,14 +74,12 @@ export function CanvasTextNodePanel({
     const prompts = useMemo(() => assets.filter((asset): asset is TextAsset => asset.kind === "text" && asset.metadata?.resourceType !== "workflow"), [assets]);
 
     const meta = node.metadata || {};
-    const primaryTextId = meta.primaryTextId || meta.texts?.[0]?.id;
-    const primaryText = meta.texts?.find((item) => item.id === primaryTextId);
-    const bodyText = (primaryText?.content ?? meta.content ?? "").trim();
-    const value = meta.composerContent ?? (bodyText ? "" : meta.prompt ?? "");
+    const { bodyText, composerText: value } = textNodeDraft(meta);
     const outputMode = meta.llmOutputMode === "list" ? "list" : "text";
     const reasoningEffort = meta.reasoningEffort || global.reasoningEffort || "auto";
     const textCount = Math.max(1, Math.min(15, Math.floor(Number(meta.textCount) || 1)));
     const activeModel = resolveModelForCapability(global, meta.model, "text");
+    const webModelMeta = isWebChannelModel(activeModel) ? getWebModelMeta(activeModel) : undefined;
     const config = { ...global, model: activeModel, reasoningEffort };
 
     const referenceOrder = meta.referenceNodeOrder;
@@ -313,7 +315,7 @@ export function CanvasTextNodePanel({
                                     className="!h-8 !gap-1 !rounded-xl !px-2 !text-xs"
                                     config={config}
                                     value={config.model}
-                                    onChange={(model) => patch({ model })}
+                                    onChange={(model) => patch(isWebChannelModel(model) ? defaultWebNodeMetadataPatch(model) : { model })}
                                     capability="text"
                                     groupByChannel="list"
                                     menuZoom={large ? 1 : undefined}
@@ -324,12 +326,36 @@ export function CanvasTextNodePanel({
                                     fullWidth
                                 />
                             </div>
-                            <div className="flex shrink-0 items-center gap-px rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
-                                <ReasoningParameter value={reasoningEffort} disabled={isRunning || isWebChannelModel(config.model)} title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义推理强度" : undefined} displayOverride={isWebChannelModel(config.model) ? "默认" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ reasoningEffort: next })} />
-                                {outputMode === "text" && (
-                                    <TextCountParameter value={isWebChannelModel(config.model) ? 1 : textCount} disabled={isRunning || isWebChannelModel(config.model)} title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义数量" : undefined} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ textCount: next })} />
-                                )}
-                            </div>
+                            {webModelMeta ? (
+                                <WebChannelChatControls
+                                    meta={webModelMeta}
+                                    deepThinking={meta.deepThinking}
+                                    smartSearch={meta.smartSearch}
+                                    answerMode={meta.answerMode}
+                                    thinkingLevel={meta.reasoningEffort}
+                                    forceNewWebSession={meta.forceNewWebSession}
+                                    disabled={isRunning}
+                                    fixedZoom={large ? 1 : undefined}
+                                    onChange={patch}
+                                />
+                            ) : (
+                                <div className="flex shrink-0 items-center gap-px rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
+                                    <ReasoningParameter value={reasoningEffort} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ reasoningEffort: next })} />
+                                    {outputMode === "text" && (
+                                        <TextCountParameter value={textCount} disabled={isRunning} fixedZoom={large ? 1 : undefined} onChange={(next) => patch({ textCount: next })} />
+                                    )}
+                                </div>
+                            )}
+                            {outputMode === "text" && onRunPresetTool ? (
+                                <div className="flex shrink-0 items-center rounded-xl p-0.5" style={{ background: theme.glass.inset }}>
+                                    <TextPresetToolBar
+                                        hasText={Boolean(value.trim() || bodyText || hasUpstreamText)}
+                                        hasImage={imageNumbers.size > 0}
+                                        disabled={isRunning}
+                                        onRunTool={(action) => onRunPresetTool(node.id, action)}
+                                    />
+                                </div>
+                            ) : null}
                             <button
                                 type="button"
                                 aria-label={isRunning ? "停止生成" : outputMode === "list" ? "生成多维表格" : "生成文本"}
@@ -362,24 +388,27 @@ export function CanvasTextNodePanel({
 
 function ReasoningParameter({ value, disabled, title, displayOverride, fixedZoom, onChange }: { value: ReasoningEffort; disabled: boolean; title?: string; displayOverride?: string; fixedZoom?: number; onChange: (effort: ReasoningEffort) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const index = Math.max(0, REASONING_OPTIONS.indexOf(value));
-    const current = REASONING_OPTIONS[index] || "auto";
+    const current = REASONING_OPTIONS.includes(value) ? value : "auto";
+    const items = REASONING_OPTIONS.map((item) => ({ value: item, label: reasoningEffortLabel(item) }));
     return (
-        <ParameterMenu label="推理" ariaLabel="推理强度" title={title} value={displayOverride ?? reasoningEffortLabel(current)} disabled={disabled} fixedZoom={fixedZoom}>
-            {() => (
-                <CapsuleSlider
+        <ParameterMenu
+            label="推理"
+            ariaLabel="推理强度"
+            title={title}
+            value={displayOverride ?? reasoningEffortLabel(current)}
+            disabled={disabled}
+            menuWidth={268}
+            fixedZoom={fixedZoom}
+        >
+            {(close) => (
+                <OptionGridPicker
                     theme={theme}
                     title="推理强度"
-                    valueLabel={reasoningEffortLabel(current)}
-                    min={0}
-                    max={REASONING_OPTIONS.length - 1}
-                    value={index}
-                    ariaLabel="推理强度滑块"
-                    stops={REASONING_OPTIONS.map((item, i) => ({ value: i, label: reasoningEffortLabel(item) }))}
-                    onChange={(nextIdx) => {
-                        const picked = REASONING_OPTIONS[nextIdx];
-                        if (picked) onChange(picked);
-                    }}
+                    options={items}
+                    value={current}
+                    columns={4}
+                    onChange={(next) => onChange(next as ReasoningEffort)}
+                    onDone={close}
                 />
             )}
         </ParameterMenu>
@@ -389,25 +418,26 @@ function ReasoningParameter({ value, disabled, title, displayOverride, fixedZoom
 function TextCountParameter({ value, disabled, title, fixedZoom, onChange }: { value: number; disabled: boolean; title?: string; fixedZoom?: number; onChange: (count: number) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const clamped = Math.max(1, Math.min(15, Math.floor(Number(value) || 1)));
+    const items = buildCountGridItems(15, "条");
     return (
-        <ParameterMenu label="数量" ariaLabel="生成文本条数" title={title} value={`${clamped}条`} disabled={disabled} fixedZoom={fixedZoom}>
-            {() => (
-                <CapsuleSlider
+        <ParameterMenu
+            label="数量"
+            ariaLabel="生成文本条数"
+            title={title}
+            value={`${clamped}条`}
+            disabled={disabled}
+            menuWidth={300}
+            fixedZoom={fixedZoom}
+        >
+            {(close) => (
+                <OptionGridPicker
                     theme={theme}
                     title="生成数量"
-                    valueLabel={`${clamped}条`}
-                    min={1}
-                    max={15}
-                    value={clamped}
-                    ariaLabel="生成文本数量滑块"
-                    stops={[
-                        { value: 1, label: "1条" },
-                        { value: 2, label: "2条" },
-                        { value: 4, label: "4条" },
-                        { value: 8, label: "8条" },
-                        { value: 15, label: "15条" },
-                    ]}
-                    onChange={(next) => onChange(Math.max(1, Math.min(15, next)))}
+                    options={items}
+                    value={String(clamped)}
+                    columns={5}
+                    onChange={(next) => onChange(Math.max(1, Math.min(15, Number(next) || 1)))}
+                    onDone={close}
                 />
             )}
         </ParameterMenu>

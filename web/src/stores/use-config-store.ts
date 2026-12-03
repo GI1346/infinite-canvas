@@ -57,8 +57,15 @@ export type AiConfig = {
     models: string[];
     quality: string;
     size: string;
+    imageAspectRatio?: string;
     imageResolution?: string;
+    imageFormat?: string;
     background: string;
+    imageBackground?: string;
+    deepThinking?: boolean;
+    smartSearch?: boolean;
+    answerMode?: string;
+    forceNewWebSession?: boolean;
     count: string;
     canvasImageCount: string;
     proxyEnabled: boolean;
@@ -214,6 +221,11 @@ export const defaultConfig: AiConfig = {
     quality: "auto",
     size: "2048x2048",
     background: "",
+    imageBackground: "auto",
+    deepThinking: undefined,
+    smartSearch: undefined,
+    answerMode: undefined,
+    forceNewWebSession: false,
     count: "1",
     canvasImageCount: "1",
     proxyEnabled: false,

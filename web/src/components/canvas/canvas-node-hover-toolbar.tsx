@@ -324,7 +324,7 @@ const groupColors = [
     { label: "黄色", value: "#f59e0b" }, { label: "橙色", value: "#f97316" }, { label: "红色", value: "#f43f5e" },
 ];
 
-export function CanvasGroupColorToolbar({ node, viewport, onColorChange }: { node: CanvasNodeData; viewport: ViewportTransform; onColorChange: (color: string | undefined) => void }) {
+export function CanvasGroupColorToolbar({ node, viewport, onColorChange, running, onBatchGenerate }: { node: CanvasNodeData; viewport: ViewportTransform; onColorChange: (color: string | undefined) => void; running?: boolean; onBatchGenerate?: () => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const [open, setOpen] = useState(false);
     const ref = useRef<HTMLDivElement>(null);
@@ -338,7 +338,10 @@ export function CanvasGroupColorToolbar({ node, viewport, onColorChange }: { nod
         <div ref={ref} data-group-color-toolbar={node.id} data-canvas-overlay data-canvas-no-zoom data-canvas-shortcuts-ignore className="absolute z-[75] flex -translate-x-1/2 flex-col items-center gap-2"
             style={{ left: viewport.x + (node.position.x + node.width / 2) * viewport.k, top: viewport.y + (node.position.y + node.height) * viewport.k + 12, color: theme.node.text }}
             onPointerDown={(event) => event.stopPropagation()} onMouseDown={(event) => event.stopPropagation()} onKeyDown={(event) => { event.stopPropagation(); if (event.key === "Escape") setOpen(false); }} onWheel={(event) => event.stopPropagation()}>
+            <div className="flex items-center gap-2">
             <button type="button" aria-label="分组颜色" aria-expanded={open} title="设置分组颜色" className="flex size-9 items-center justify-center rounded-xl border" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, boxShadow: theme.toolbar.shadow }} onClick={() => setOpen((value) => !value)}><Palette size={18} /><span className="ml-0.5 size-1.5 rounded-full" style={{ background: node.metadata?.groupColor || theme.node.muted }} /></button>
+            {onBatchGenerate && <button type="button" disabled={running} onClick={onBatchGenerate} className="flex h-9 items-center gap-1.5 rounded-lg px-2.5 text-xs hover:bg-black/5 dark:hover:bg-white/10 disabled:opacity-50"><Sparkles size={14} />{running ? "批量生成中…" : "批量生成"}</button>}
+            </div>
             {open && <div role="group" aria-label="选择分组颜色" className="grid grid-cols-3 gap-2 rounded-xl border p-2" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, boxShadow: theme.toolbar.shadow }}>
                 {groupColors.map((color) => <button key={color.label} type="button" aria-label={color.label} aria-pressed={node.metadata?.groupColor === color.value} title={color.label} className="grid size-7 place-items-center rounded-lg border" style={{ background: color.value || theme.node.muted, borderColor: theme.toolbar.border, color: theme.node.panel, outline: node.metadata?.groupColor === color.value ? "2px solid " + theme.node.text : undefined, outlineOffset: 2 }} onClick={() => onColorChange(color.value)}>{node.metadata?.groupColor === color.value && <Check size={18} />}</button>)}
             </div>}

@@ -1,23 +1,25 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ArrowLeftRight, ChevronDown, ChevronUp, Film, ImagePlus, LoaderCircle, Maximize2, Play, Sparkles, Square, Users, Video as VideoIcon, Volume2, VolumeX, X } from "lucide-react";
-import { Popover } from "radix-ui";
 import { useTranslation } from "react-i18next";
 
-import { ModelPicker, useCanvasMenuZoom } from "@/components/model-picker";
+import { ModelPicker } from "@/components/model-picker";
 import { normalizeVideoModeValue } from "@/components/video-settings-panel";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { buildGenerationConfig } from "@/lib/canvas/canvas-generation-helpers";
 import { buildCanvasResourceReferences, getGroupResourceNodes, orderReferenceNodes, type CanvasResourceReference } from "@/lib/canvas/canvas-resource-references";
 import { VIDEO_QUICK_CAMERA_CHIPS } from "@/lib/canvas/video-presets";
-import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, resolveEffectiveVideoMode, videoDurationRangeForModel, videoDurationStopsForRange, videoRatioOptions, videoResolutionStopsForModel, type VideoExplicitMode } from "@/lib/media-size";
+import { clampVideoResolutionToStops, clampVideoSecondsToRange, computeVideoSize, formatVideoResolutionLabel, inferVideoRatio, resolveEffectiveVideoMode, videoDurationRangeForModel, videoRatioOptions, videoResolutionStopsForModel, type VideoExplicitMode } from "@/lib/media-size";
 import { fetchAutoDLWorkflowSpec, type AutoDLWorkflowSpec } from "@/services/api/relay-adapters";
-import { isWebChannelModel } from "@/services/web-channels/catalog";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { WebChannelUnifiedVideoControls, defaultWebNodeMetadataPatch } from "./web-channel-param-controls";
 import { boolConfig, decodeChannelModel, modelOptionName, useConfigStore, useEffectiveConfig } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
 import { CanvasNodeType, type CanvasNodeData } from "@/types/canvas";
 import type { GalleryImage } from "@/pages/gallery/gallery-data";
 import { CanvasGenerationEditorModal, composerInputSurface, expandedComposerInputSurface } from "./canvas-generation-editor-modal";
 import { AspectRatioPicker } from "./canvas-aspect-ratio-picker";
+import { buildVideoDurationGridItems } from "./canvas-option-grid-picker";
+import { CanvasUnifiedParamsPopover, UnifiedSegmentedRow } from "./canvas-unified-params-popover";
 import { CanvasNodeReferenceBar } from "./canvas-node-reference-bar";
 import { CanvasPromptChipInput, type PromptChipInputHandle } from "./canvas-prompt-chip-input";
 import { VideoCharacterLibraryModal, VideoMovementLibraryModal, VideoPresetPromptsModal } from "./canvas-video-modals";
@@ -124,7 +126,6 @@ export function CanvasVideoNodePanel({
         }
         return durationRangeFor(config.model);
     }, [activeChannel?.apiFormat, dynamicAutoDLSpec, config.model, globalConfig.channels]);
-    const durationStops = useMemo(() => videoDurationStopsForRange(durationRange), [durationRange]);
     const resolution = clampVideoResolutionToStops(config.vquality, resolutionStops);
     const ratio = inferVideoRatio(node.metadata?.size || "16:9");
     const seconds = clampVideoSecondsToRange(config.videoSeconds || "6", durationRange);
@@ -143,6 +144,21 @@ export function CanvasVideoNodePanel({
         [upstreamNodes],
     );
     const effectiveVideoMode = resolveEffectiveVideoMode(selectedVideoMode, orderedImageNodes.length, nonImageMediaCount);
+    const webModelMeta = isWebChannelModel(config.model) ? getWebModelMeta(config.model) : undefined;
+    const activeWebVideoMode = webModelMeta?.videoModes?.length
+        ? webModelMeta.videoModes.find((item) => item.value === config.videoMode)?.value ??
+          webModelMeta.defaultVideoMode ??
+          webModelMeta.videoModes[0].value
+        : undefined;
+    const uiVideoMode: VideoExplicitMode = activeWebVideoMode
+        ? activeWebVideoMode === "text-to-video"
+            ? "text"
+            : activeWebVideoMode === "first-frame"
+              ? "first"
+              : activeWebVideoMode === "first-last-frame" || activeWebVideoMode === "frames"
+                ? "frames"
+                : "reference"
+        : effectiveVideoMode;
     const imageNumbers = useMemo(
         () => new Map(mentionReferences.filter((item) => item.active && item.kind === "image").map(({ nodeId }, index) => [nodeId, index + 1])),
         [mentionReferences],
@@ -190,9 +206,12 @@ export function CanvasVideoNodePanel({
             url: item.url,
             width: 720,
             height: 960,
-            category: "角色库",
             prompt: "",
-        } as GalleryImage);
+            model: "",
+            quality: "",
+            date: 0,
+            sources: [],
+        });
     };
 
     const toolChipClass = "inline-flex h-7 shrink-0 items-center gap-1 rounded-lg px-2 text-[11px] font-medium transition hover:bg-black/[0.06] dark:hover:bg-white/[0.09] disabled:opacity-40";
@@ -248,31 +267,51 @@ export function CanvasVideoNodePanel({
             {/* 顶栏：5 种可选模式（可不选自动识别）+ 角色库 / 运镜 / 预设提示词 / 画布参考 + 放大/收起 */}
             <div className="flex min-w-0 flex-wrap items-center gap-1.5">
                 <div className="inline-flex shrink-0 flex-wrap items-center rounded-xl p-0.5 text-[11px] font-medium" style={{ background: theme.glass.inset }} role="group" aria-label="视频生成模式（可选）">
-                    {([
-                        ["text", "文生视频"],
-                        ["first", "首帧"],
-                        ["last", "尾帧"],
-                        ["frames", "首尾帧"],
-                        ["reference", "全能参考"],
-                    ] as ReadonlyArray<readonly [VideoExplicitMode, string]>).map(([value, label]) => {
-                        const active = selectedVideoMode === value;
-                        return (
-                            <button
-                                key={value}
-                                type="button"
-                                aria-pressed={active}
-                                title={active ? `已选「${label}」（再次点击取消并按连线自动识别）` : `锁定为「${label}」模式`}
-                                disabled={isRunning}
-                                className="rounded-lg px-2 py-1 transition"
-                                style={active ? { background: theme.node.panel, color: theme.accent.base } : { color: theme.node.muted }}
-                                onClick={() => onConfigChange(node.id, { videoMode: active ? "auto" : value })}
-                            >
-                                {label}
-                            </button>
-                        );
-                    })}
+                    {webModelMeta?.videoModes?.length
+                        ? webModelMeta.videoModes.map((item) => {
+                              const active = activeWebVideoMode === item.value;
+                              return (
+                                  <button
+                                      key={item.value}
+                                      type="button"
+                                      aria-pressed={active}
+                                      title={item.hint || item.label}
+                                      disabled={isRunning}
+                                      className="rounded-lg px-2 py-1 transition"
+                                      style={active ? { background: theme.node.panel, color: theme.accent.base } : { color: theme.node.muted }}
+                                      onClick={() => onConfigChange(node.id, { videoMode: item.value })}
+                                  >
+                                      {item.label}
+                                  </button>
+                              );
+                          })
+                        : (
+                              [
+                                  ["text", "文生视频"],
+                                  ["first", "首帧"],
+                                  ["last", "尾帧"],
+                                  ["frames", "首尾帧"],
+                                  ["reference", "全能参考"],
+                              ] as ReadonlyArray<readonly [VideoExplicitMode, string]>
+                          ).map(([value, label]) => {
+                              const active = selectedVideoMode === value;
+                              return (
+                                  <button
+                                      key={value}
+                                      type="button"
+                                      aria-pressed={active}
+                                      title={active ? `已选「${label}」（再次点击取消并按连线自动识别）` : `锁定为「${label}」模式`}
+                                      disabled={isRunning}
+                                      className="rounded-lg px-2 py-1 transition"
+                                      style={active ? { background: theme.node.panel, color: theme.accent.base } : { color: theme.node.muted }}
+                                      onClick={() => onConfigChange(node.id, { videoMode: active ? "auto" : value })}
+                                  >
+                                      {label}
+                                  </button>
+                              );
+                          })}
                 </div>
-                {selectedVideoMode === "auto" && (
+                {!webModelMeta?.videoModes?.length && selectedVideoMode === "auto" && (
                     <span
                         className="inline-flex shrink-0 items-center rounded-lg border border-dashed px-1.5 py-0.5 text-[10px]"
                         style={{ borderColor: theme.node.stroke, color: theme.node.muted }}
@@ -318,16 +357,16 @@ export function CanvasVideoNodePanel({
             {(large || !collapsed) && (
                 <>
                     {/* 参考素材区：按「选定模式」或「未选时的连线自动状态」展示 */}
-                    {effectiveVideoMode === "text" ? (
-                        selectedVideoMode === "text" && (orderedImageNodes.length > 0 || nonImageMediaCount > 0) ? (
+                    {uiVideoMode === "text" ? (
+                        (selectedVideoMode === "text" || activeWebVideoMode === "text-to-video") && (orderedImageNodes.length > 0 || nonImageMediaCount > 0) ? (
                             <div className="flex items-center justify-between gap-2 rounded-xl border px-2.5 py-1.5 text-[11px]" style={{ borderColor: theme.glass.insetBorder, background: theme.glass.inset, color: theme.node.muted }}>
                                 <span>已选「文生视频」：生成时将忽略画布连入的 {orderedImageNodes.length + nonImageMediaCount} 个媒体素材。</span>
-                                <button type="button" disabled={isRunning} className="shrink-0 font-medium underline hover:opacity-80 disabled:opacity-40" style={{ color: theme.accent.base }} onClick={() => onConfigChange(node.id, { videoMode: "auto" })}>
-                                    取消锁定
+                                <button type="button" disabled={isRunning} className="shrink-0 font-medium underline hover:opacity-80 disabled:opacity-40" style={{ color: theme.accent.base }} onClick={() => onConfigChange(node.id, { videoMode: webModelMeta?.defaultVideoMode || "auto" })}>
+                                    {webModelMeta ? "切回默认" : "取消锁定"}
                                 </button>
                             </div>
                         ) : null
-                    ) : effectiveVideoMode === "first" ? (
+                    ) : uiVideoMode === "first" ? (
                         <div className="flex flex-wrap items-center gap-2">
                             {renderFrameSlot("首帧", theme.accent.base, orderedImageNodes[0])}
                             {(orderedImageNodes.length > 1 || nonImageMediaCount > 0) && (
@@ -336,7 +375,7 @@ export function CanvasVideoNodePanel({
                                 </span>
                             )}
                         </div>
-                    ) : effectiveVideoMode === "last" ? (
+                    ) : uiVideoMode === "last" ? (
                         <div className="flex flex-wrap items-center gap-2">
                             {renderFrameSlot("尾帧", "#38bdf8", orderedImageNodes[0])}
                             <span className="text-[11px]" style={{ color: theme.node.muted }}>
@@ -344,7 +383,7 @@ export function CanvasVideoNodePanel({
                                 {orderedImageNodes.length > 1 || nonImageMediaCount > 0 ? `，已忽略其余 ${orderedImageNodes.length - 1 + nonImageMediaCount} 个素材` : ""}
                             </span>
                         </div>
-                    ) : effectiveVideoMode === "frames" ? (
+                    ) : uiVideoMode === "frames" ? (
                         <div className="flex items-center gap-1.5">
                             {renderFrameSlot("首帧", theme.accent.base, orderedImageNodes[0])}
                             <button
@@ -420,6 +459,10 @@ export function CanvasVideoNodePanel({
                                 config={config}
                                 value={config.model}
                                 onChange={(model) => {
+                                    if (isWebChannelModel(model)) {
+                                        onConfigChange(node.id, defaultWebNodeMetadataPatch(model));
+                                        return;
+                                    }
                                     const nextStops = resolutionStopsFor(model);
                                     const nextResolution = clampVideoResolutionToStops(config.vquality, nextStops);
                                     const nextSeconds = clampVideoSecondsToRange(config.videoSeconds || "6", durationRangeFor(model));
@@ -433,124 +476,110 @@ export function CanvasVideoNodePanel({
                                 className="!h-8 !gap-1 !rounded-xl !px-2 !text-xs"
                             />
                         </div>
-                        <div className="inline-flex h-8 shrink-0 items-center gap-0.5 rounded-xl p-0.5 text-[11px]" style={{ background: theme.glass.inset }}>
-                            <VideoParamMenu
-                                ariaLabel="视频比例"
-                                label="比例"
-                                value={ratio === "auto" ? "自动" : ratio}
-                                disabled={isRunning}
-                                menuWidth={268}
-                                fixedZoom={large ? 1 : undefined}
-                            >
-                                {(closeMenu) => (
-                                    <AspectRatioPicker
-                                        theme={theme}
-                                        options={videoRatioOptions}
-                                        value={ratio}
-                                        onChange={applyRatio}
-                                        onDone={closeMenu}
-                                        title="视频比例"
-                                        columns={3}
-                                    />
-                                )}
-                            </VideoParamMenu>
-                            <VideoParamMenu
-                                ariaLabel="视频清晰度"
-                                label="清晰"
-                                title={isWebChannelModel(config.model) ? "网页端账号暂不支持自定义清晰度" : undefined}
-                                value={isWebChannelModel(config.model) ? "默认" : formatVideoResolutionLabel(resolution)}
-                                disabled={isRunning || isWebChannelModel(config.model)}
-                                wide
-                                fixedZoom={large ? 1 : undefined}
-                            >
-                                {() => {
-                                    if (resolutionStops.length <= 1) {
-                                        const only = resolutionStops[0] || { value: resolution, label: formatVideoResolutionLabel(resolution) };
+                        <div className="inline-flex shrink-0 flex-wrap items-center gap-1 text-[11px]">
+                            {webModelMeta ? (
+                                <WebChannelUnifiedVideoControls
+                                    meta={webModelMeta}
+                                    ratio={node.metadata?.imageAspectRatio || (node.metadata?.size && node.metadata.size !== "2048x2048" ? node.metadata.size : undefined)}
+                                    vquality={node.metadata?.vquality || config.vquality}
+                                    seconds={node.metadata?.seconds || config.videoSeconds}
+                                    background={node.metadata?.background ?? config.background}
+                                    count={node.metadata?.count}
+                                    forceNewWebSession={node.metadata?.forceNewWebSession}
+                                    disabled={isRunning}
+                                    fixedZoom={large ? 1 : undefined}
+                                    onChange={(next) => {
+                                        onConfigChange(node.id, {
+                                            ...(next.ratio !== undefined ? { imageAspectRatio: next.ratio } : {}),
+                                            ...(next.size !== undefined ? { size: next.size } : {}),
+                                            ...(next.vquality !== undefined ? { vquality: next.vquality } : {}),
+                                            ...(next.seconds !== undefined ? { seconds: next.seconds } : {}),
+                                            ...(next.background !== undefined ? { background: next.background } : {}),
+                                            ...(next.count !== undefined ? { count: next.count } : {}),
+                                            ...(next.forceNewWebSession !== undefined ? { forceNewWebSession: next.forceNewWebSession } : {}),
+                                        });
+                                    }}
+                                />
+                            ) : (
+                                <CanvasUnifiedParamsPopover
+                                    ariaLabel="视频生成参数"
+                                    summary={`${ratio === "auto" ? "自动" : ratio} · ${formatVideoResolutionLabel(resolution)} · ${seconds}s · ${generateAudio ? "音频" : "静音"}`}
+                                    disabled={isRunning}
+                                    fixedZoom={large ? 1 : undefined}
+                                    menuWidth={340}
+                                >
+                                    {() => {
+                                        const durationPicker = buildVideoDurationGridItems(durationRange.min, durationRange.max, seconds);
                                         return (
-                                            <div className="space-y-1.5">
-                                                <div className="flex items-center justify-between text-[11px]">
-                                                    <span style={{ color: theme.node.muted }}>视频清晰度</span>
-                                                    <span className="rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold" style={{ background: theme.accent.soft, color: theme.accent.base }}>
-                                                        {only.label}
-                                                    </span>
-                                                </div>
-                                                <div className="text-[11px]" style={{ color: theme.node.muted }}>
-                                                    当前模型固定支持 {only.label} 输出
-                                                </div>
-                                            </div>
+                                            <>
+                                                <AspectRatioPicker
+                                                    theme={theme}
+                                                    options={videoRatioOptions}
+                                                    value={ratio}
+                                                    onChange={applyRatio}
+                                                    title="视频比例"
+                                                    columns={3}
+                                                />
+                                                <UnifiedSegmentedRow
+                                                    theme={theme}
+                                                    title="视频清晰度"
+                                                    badge={resolutionStops.length <= 1 ? "当前模型固定" : undefined}
+                                                    options={resolutionStops.map((item) => ({ value: item.value, label: item.label }))}
+                                                    value={resolution}
+                                                    disabled={isRunning}
+                                                    onChange={applyResolution}
+                                                />
+                                                <UnifiedSegmentedRow
+                                                    theme={theme}
+                                                    title={durationRange.min >= durationRange.max ? "视频时长" : `视频时长 (${durationRange.min}–${durationRange.max}s)`}
+                                                    badge={durationRange.min >= durationRange.max ? "当前模型固定" : undefined}
+                                                    options={durationPicker.items}
+                                                    value={String(seconds)}
+                                                    disabled={isRunning}
+                                                    onChange={(next) => onConfigChange(node.id, { seconds: clampVideoSecondsToRange(next, durationRange) })}
+                                                    trailing={
+                                                        durationPicker.allowCustom ? (
+                                                            <label className="inline-flex items-center gap-1 text-[10px]" style={{ color: theme.node.muted }}>
+                                                                <span>自定义</span>
+                                                                <input
+                                                                    type="number"
+                                                                    min={durationRange.min}
+                                                                    max={durationRange.max}
+                                                                    aria-label="自定义视频时长"
+                                                                    disabled={isRunning}
+                                                                    value={seconds}
+                                                                    onChange={(event) => {
+                                                                        const parsed = Math.floor(Number(event.target.value));
+                                                                        if (Number.isFinite(parsed) && parsed >= durationRange.min) {
+                                                                            onConfigChange(node.id, { seconds: clampVideoSecondsToRange(String(parsed), durationRange) });
+                                                                        }
+                                                                    }}
+                                                                    onKeyDown={stop}
+                                                                    onMouseDown={stop}
+                                                                    className="h-5 w-11 rounded-md border px-1 text-center font-mono text-[11px] font-semibold outline-none [appearance:textfield] [&::-webkit-inner-spin-button]:appearance-none [&::-webkit-outer-spin-button]:appearance-none"
+                                                                    style={{ background: theme.glass.inset, borderColor: theme.glass.insetBorder, color: theme.node.text }}
+                                                                />
+                                                                <span>s</span>
+                                                            </label>
+                                                        ) : undefined
+                                                    }
+                                                />
+                                                <UnifiedSegmentedRow
+                                                    theme={theme}
+                                                    title="音频选项"
+                                                    options={[
+                                                        { value: "true", label: "开启音频" },
+                                                        { value: "false", label: "静音" },
+                                                    ]}
+                                                    value={generateAudio ? "true" : "false"}
+                                                    disabled={isRunning}
+                                                    onChange={(next) => onConfigChange(node.id, { generateAudio: next })}
+                                                />
+                                            </>
                                         );
-                                    }
-                                    const index = Math.max(0, resolutionStops.findIndex((item) => item.value === resolution));
-                                    const current = resolutionStops[index] || resolutionStops[0];
-                                    return (
-                                        <VideoCapsuleSlider
-                                            title="视频清晰度"
-                                            valueLabel={current.label}
-                                            min={0}
-                                            max={resolutionStops.length - 1}
-                                            value={index}
-                                            ariaLabel="视频清晰度滑块"
-                                            stops={resolutionStops.map((item, i) => ({ value: i, label: item.label }))}
-                                            onChange={(nextIdx) => {
-                                                const picked = resolutionStops[nextIdx];
-                                                if (picked) applyResolution(picked.value);
-                                            }}
-                                        />
-                                    );
-                                }}
-                            </VideoParamMenu>
-                            <VideoParamMenu
-                                ariaLabel="视频时长"
-                                label="时长"
-                                value={`${seconds}s`}
-                                disabled={isRunning}
-                                wide
-                                fixedZoom={large ? 1 : undefined}
-                            >
-                                {() => {
-                                    const numSeconds = Number(seconds) || durationRange.min;
-                                    if (durationRange.min >= durationRange.max) {
-                                        return (
-                                            <div className="space-y-1.5">
-                                                <div className="flex items-center justify-between text-[11px]">
-                                                    <span style={{ color: theme.node.muted }}>视频时长</span>
-                                                    <span className="rounded-md px-1.5 py-0.5 font-mono text-[11px] font-semibold" style={{ background: theme.accent.soft, color: theme.accent.base }}>
-                                                        {durationRange.min}s
-                                                    </span>
-                                                </div>
-                                                <div className="text-[11px]" style={{ color: theme.node.muted }}>
-                                                    当前模型固定支持 {durationRange.min}s 输出
-                                                </div>
-                                            </div>
-                                        );
-                                    }
-                                    return (
-                                        <VideoCapsuleSlider
-                                            title={`视频时长 (${durationRange.min}–${durationRange.max}s)`}
-                                            valueLabel={`${numSeconds}s`}
-                                            min={durationRange.min}
-                                            max={durationRange.max}
-                                            value={numSeconds}
-                                            ariaLabel="视频时长滑块"
-                                            stops={durationStops}
-                                            onChange={(next) => onConfigChange(node.id, { seconds: clampVideoSecondsToRange(next, durationRange) })}
-                                        />
-                                    );
-                                }}
-                            </VideoParamMenu>
-                            <span className="mx-0.5 h-4 w-px shrink-0" style={{ background: theme.glass.insetBorder }} />
-                            <button
-                                type="button"
-                                aria-label="视频音频开关"
-                                title={generateAudio ? "已开启音频生成" : "已设为静音"}
-                                disabled={isRunning}
-                                className="inline-flex h-7 items-center justify-center gap-1 rounded-lg px-2 text-[11px] font-medium leading-none transition hover:opacity-85 disabled:opacity-45"
-                                style={generateAudio ? { background: theme.accent.soft, color: theme.accent.base } : { color: theme.node.muted }}
-                                onClick={() => onConfigChange(node.id, { generateAudio: generateAudio ? "false" : "true" })}
-                            >
-                                {generateAudio ? <Volume2 className="size-3.5" /> : <VolumeX className="size-3.5" />}
-                                <span>{generateAudio ? "音频" : "静音"}</span>
-                            </button>
+                                    }}
+                                </CanvasUnifiedParamsPopover>
+                            )}
                         </div>
                         <button
                             type="button"
@@ -587,121 +616,5 @@ export function CanvasVideoNodePanel({
             <VideoMovementLibraryModal open={movementModalOpen} onClose={() => setMovementModalOpen(false)} onSelectMovement={(movement) => insertClause(`${movement.name}：${movement.prompt}`)} />
             <VideoPresetPromptsModal open={presetModalOpen} onClose={() => setPresetModalOpen(false)} onInsertPrompt={insertClause} />
         </>
-    );
-}
-
-function VideoParamMenu({ label, ariaLabel, title, value, disabled, wide, menuWidth, fixedZoom, children }: { label: string; ariaLabel: string; title?: string; value: string; disabled?: boolean; wide?: boolean; menuWidth?: number; fixedZoom?: number; children: (close: () => void) => ReactNode }) {
-    const [open, setOpen] = useState(false);
-    const { triggerRef, zoom } = useCanvasMenuZoom(open);
-    const menuZoom = fixedZoom ?? zoom;
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    return (
-        <Popover.Root open={open && !disabled} onOpenChange={setOpen}>
-            <Popover.Trigger asChild>
-                <button
-                    ref={triggerRef}
-                    type="button"
-                    aria-label={ariaLabel}
-                    title={title}
-                    disabled={disabled}
-                    data-canvas-no-zoom
-                    className="inline-flex h-7 min-w-0 items-center justify-center gap-1 rounded-lg px-2 leading-none transition hover:bg-black/5 focus-visible:outline disabled:cursor-not-allowed disabled:opacity-35 disabled:hover:bg-transparent dark:hover:bg-white/10 dark:disabled:hover:bg-transparent"
-                    style={{ background: open ? theme.node.panel : "transparent", color: theme.node.text }}
-                >
-                    <span className="text-[10px]" style={{ color: theme.node.muted }}>{label}</span>
-                    <span className="font-mono text-[11px] font-semibold">{value}</span>
-                    <ChevronDown size={11} className="shrink-0 opacity-55" />
-                </button>
-            </Popover.Trigger>
-            <Popover.Portal>
-                <Popover.Content
-                    aria-label={`${label}选项`}
-                    data-canvas-overlay
-                    data-canvas-no-zoom
-                    className={`bf-spring-pop z-[1250] max-w-[calc(100vw-24px)] border shadow-xl outline-none ${menuWidth ? "rounded-2xl p-3" : "rounded-xl p-1.5"}`}
-                    style={{ width: menuWidth ?? (wide ? 248 : 196), zoom: menuZoom, background: theme.node.panel, color: theme.node.text, borderColor: theme.node.stroke }}
-                    align="center"
-                    sideOffset={8 * menuZoom}
-                    collisionPadding={12}
-                    updatePositionStrategy="always"
-                    onPointerDown={(event) => event.stopPropagation()}
-                    onMouseDown={(event) => event.stopPropagation()}
-                    onWheel={(event) => event.stopPropagation()}
-                >
-                    {children(() => setOpen(false))}
-                </Popover.Content>
-            </Popover.Portal>
-        </Popover.Root>
-    );
-}
-
-function VideoCapsuleSlider({
-    title,
-    valueLabel,
-    preview,
-    min,
-    max,
-    value,
-    ariaLabel,
-    stops,
-    onChange,
-}: {
-    title: string;
-    valueLabel: string;
-    preview?: ReactNode;
-    min: number;
-    max: number;
-    value: number;
-    ariaLabel: string;
-    stops: Array<{ value: number; label: string }>;
-    onChange: (value: number) => void;
-}) {
-    const theme = canvasThemes[useThemeStore((state) => state.theme)];
-    const span = Math.max(1, max - min);
-    const pct = Math.max(0, Math.min(100, ((value - min) / span) * 100));
-    return (
-        <div className="space-y-2.5 p-1.5">
-            <div className="flex items-center justify-between text-xs">
-                <span style={{ color: theme.node.muted }}>{title}</span>
-                <span className="inline-flex items-center gap-1.5 font-mono font-semibold" style={{ color: theme.accent.base }}>
-                    {preview}
-                    <span>{valueLabel}</span>
-                </span>
-            </div>
-            <div className="relative h-8 w-full overflow-hidden rounded-xl border" style={{ borderColor: theme.glass.insetBorder, background: theme.glass.inset }}>
-                <div
-                    className="pointer-events-none absolute inset-y-0 left-0 rounded-r-lg transition-[width] duration-75"
-                    style={{ width: `max(18px, ${pct}%)`, background: theme.accent.soft }}
-                >
-                    <span className="absolute right-1.5 top-1/2 h-4 w-1 -translate-y-1/2 rounded-full shadow-xs" style={{ background: theme.accent.base }} />
-                </div>
-                <input
-                    type="range"
-                    aria-label={ariaLabel}
-                    min={min}
-                    max={max}
-                    step={1}
-                    value={value}
-                    className="absolute inset-0 h-full w-full cursor-ew-resize opacity-0"
-                    onChange={(event) => onChange(Number(event.target.value))}
-                />
-            </div>
-            <div className="flex items-center justify-between gap-1 font-mono text-[10px]">
-                {stops.map((stop) => {
-                    const active = stop.value === value;
-                    return (
-                        <button
-                            key={stop.value}
-                            type="button"
-                            className="rounded px-1 py-0.5 transition hover:opacity-100"
-                            style={{ color: active ? theme.accent.base : theme.node.muted, fontWeight: active ? 700 : 500 }}
-                            onClick={() => onChange(stop.value)}
-                        >
-                            {stop.label}
-                        </button>
-                    );
-                })}
-            </div>
-        </div>
     );
 }

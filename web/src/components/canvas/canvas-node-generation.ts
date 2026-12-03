@@ -1,11 +1,26 @@
+import type { PromptToolAction } from "@/services/web-channels/prompts";
 import type { AiTextMessage } from "@/services/api/image";
 import i18n from "@/i18n";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import type { ReferenceImage } from "@/types/image";
 import type { ReferenceAudio, ReferenceVideo } from "@/types/media";
-import { CanvasNodeType, type CanvasConnection, type CanvasNodeData } from "@/types/canvas";
+import { CanvasNodeType, type CanvasConnection, type CanvasNodeData, type CanvasNodeMetadata } from "@/types/canvas";
 import { getGenerationResourceNodes, getGroupResourceNodes, orderReferenceNodes } from "@/lib/canvas/canvas-resource-references";
 import { getNodeDefinition } from "@/lib/canvas/node-registry";
+
+export function textNodeDraft(meta: Pick<CanvasNodeMetadata, "primaryTextId" | "texts" | "content" | "composerContent" | "prompt">) {
+    const primaryTextId = meta.primaryTextId || meta.texts?.[0]?.id;
+    const bodyText = (meta.texts?.find((item) => item.id === primaryTextId)?.content ?? meta.content ?? "").trim();
+    const composerText = meta.composerContent ?? (bodyText ? "" : meta.prompt ?? "");
+    return { bodyText, composerText };
+}
+
+export function resolveTextPresetInput(meta: Parameters<typeof textNodeDraft>[0], action: PromptToolAction, upstreamPrompt: string) {
+    const { bodyText, composerText } = textNodeDraft(meta);
+    const draft = composerText.trim();
+    const inputText = draft || bodyText || upstreamPrompt.trim() || (action === "describe" ? "请根据图片反推提示词" : "");
+    return { inputText, writeToComposer: action !== "describe" && Boolean(draft) };
+}
 
 export type NodeGenerationContext = {
     prompt: string;
@@ -40,8 +55,8 @@ export type NodeGenerationInput = NodeGenerationResourceInput | NodeGenerationGr
 export function buildNodeGenerationContext(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[], prompt: string): NodeGenerationContext {
     const inputs = buildNodeGenerationInputs(nodeId, nodes, connections);
     const sourceNode = nodes.find((node) => node.id === nodeId);
-    if ((sourceNode?.type === CanvasNodeType.Config || sourceNode?.type === CanvasNodeType.Text) && Boolean(sourceNode.metadata?.composerContent?.trim())) {
-        return buildComposerGenerationContext(inputs, prompt, sourceNode.metadata?.referenceNodeOrder);
+    if (Boolean(sourceNode?.metadata?.composerContent?.trim()) || /@\[node:[^\]]+\]/.test(prompt)) {
+        return buildComposerGenerationContext(inputs, prompt, sourceNode?.metadata?.referenceNodeOrder);
     }
 
     const resourceInputs = orderReferenceNodes(flattenGenerationInputs(inputs).map((input) => ({ ...input, id: input.nodeId })), sourceNode?.metadata?.referenceNodeOrder);
@@ -75,11 +90,18 @@ function buildComposerGenerationContext(inputs: NodeGenerationInput[], prompt: s
         const input = byId.get(id);
         return input ? flattenGenerationInputs([input]).map((resource) => resource.type === "text" ? `【${labels.get(resource.nodeId)}】` : labels.get(resource.nodeId)).join("、") : "";
     });
-    const blocks = resources.filter((input) => input.type === "text").map((input) => textBlock(labels.get(input.nodeId)!, input.text || ""));
+    const textResources = resources.filter((input) => input.type === "text" && Boolean(input.text?.trim()));
+    const blocks = textResources.map((input) => textBlock(labels.get(input.nodeId)!, input.text!));
     const referenceImages = resources.flatMap((input) => input.image ? [input.image] : []);
     const referenceVideos = resources.flatMap((input) => input.video ? [input.video] : []);
     const referenceAudios = resources.flatMap((input) => input.audio ? [input.audio] : []);
-    return { prompt: blocks.length ? `${text.trim()}\n\n${blocks.join("\n\n")}` : text, referenceImages, referenceVideos, referenceAudios, textCount: counts.text, imageCount: referenceImages.length, videoCount: referenceVideos.length, audioCount: referenceAudios.length };
+    const trimmedText = text.trim();
+    const resolvedPrompt = !trimmedText && textResources.length === 1
+        ? textResources[0].text!.trim()
+        : blocks.length
+          ? [trimmedText, ...blocks].filter(Boolean).join("\n\n")
+          : text;
+    return { prompt: resolvedPrompt, referenceImages, referenceVideos, referenceAudios, textCount: counts.text, imageCount: referenceImages.length, videoCount: referenceVideos.length, audioCount: referenceAudios.length };
 }
 export function buildNodeGenerationInputs(nodeId: string, nodes: CanvasNodeData[], connections: CanvasConnection[]): NodeGenerationInput[] {
     return getGenerationResourceNodes(nodeId, nodes, connections).flatMap((node): NodeGenerationInput[] => {

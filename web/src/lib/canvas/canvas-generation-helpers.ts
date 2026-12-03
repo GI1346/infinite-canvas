@@ -1,4 +1,8 @@
+import { restoreGenerationVersion } from "./canvas-generation-history";
 import { imageQualityForModel } from "@/lib/image-quality";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { defaultWebModelParams } from "@/services/web-channels/run-config";
+import { computeMediaSize, computeVideoSize } from "@/lib/media-size";
 import { hydrateWorkflowAssetUrls } from "@/lib/canvas/workflow-json";
 import type { DxTable } from "@/lib/canvas/dxos-table";
 import { defaultConfig, resolveModelForCapability, type AiConfig } from "@/stores/use-config-store";
@@ -61,7 +65,11 @@ export async function hydrateTableInputImages(table: DxTable): Promise<DxTable> 
 export async function hydrateCanvasImages(nodes: CanvasNodeData[]) {
     return Promise.all(
         nodes.map(async (source) => {
-            const node = source.metadata?.workflowAssetUrls ? await hydrateWorkflowAssetUrls(source) : source;
+            let node = source.metadata?.workflowAssetUrls ? await hydrateWorkflowAssetUrls(source) : source;
+            if (node.metadata?.generationHistory) {
+                const generationHistory = await Promise.all(node.metadata.generationHistory.map(async (item) => ({ ...item, content: node.type === CanvasNodeType.Image ? await resolveImageUrl(item.storageKey, item.content) : node.type === CanvasNodeType.Video || node.type === CanvasNodeType.Audio ? await resolveMediaUrl(item.storageKey, item.content) : item.content })));
+                node = { ...node, metadata: { ...node.metadata, generationHistory } };
+            }
             const table = node.metadata?.table;
             if (table?.inputImages) return { ...node, metadata: { ...node.metadata, table: await hydrateTableInputImages(table) } };
             const metadata = node.metadata;
@@ -111,14 +119,37 @@ export function getGenerationCount(count: string) {
     return Math.max(1, Math.min(15, Math.floor(Math.abs(Number(count)) || 1)));
 }
 
+const WEB_AUTO_RATIOS = new Set(["auto", "自动", "智能比例"]);
+
 /** 新建图片 / 生成节点的默认配置：有记忆就用记忆里的选择，没有才落到全局设置。 */
 export function newGenerationMetadata(config: AiConfig): CanvasNodeMetadata {
     const remembered: CanvasGenerationSettings = useCanvasImageSettingsStore.getState().settings || {};
+    const model = remembered.model || config.imageModel || config.model;
+    const webMeta = isWebChannelModel(model) ? getWebModelMeta(model) : undefined;
+    const webDefaults = webMeta ? defaultWebModelParams(webMeta) : undefined;
+    const webRatio =
+        webDefaults?.ratio && WEB_AUTO_RATIOS.has(webDefaults.ratio.trim().toLowerCase())
+            ? "auto"
+            : webDefaults?.ratio;
+    const webScale =
+        webDefaults?.resolution && /^(1k|2k|4k)$/i.test(webDefaults.resolution)
+            ? webDefaults.resolution.toLowerCase()
+            : "1k";
     return {
         ...remembered,
-        model: remembered.model || config.imageModel || config.model,
-        size: remembered.size || config.size,
-        count: remembered.count || getGenerationCount(config.canvasImageCount || config.count),
+        model,
+        ...(webMeta && !remembered.imageAspectRatio && webRatio
+            ? {
+                  imageAspectRatio: webRatio,
+                  imageResolution: webDefaults?.resolution ?? "auto",
+                  size: webRatio === "auto" ? "auto" : computeMediaSize(webScale, webRatio),
+              }
+            : { size: remembered.size || config.size }),
+        count:
+            remembered.count ||
+            (webMeta?.siteId === "yuanbao" && webMeta.capability === "image"
+                ? 4
+                : getGenerationCount(config.canvasImageCount || config.count)),
     };
 }
 
@@ -133,14 +164,47 @@ export function getInputSummary(inputs: NodeGenerationInput[]) {
 }
 
 export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | undefined, mode: CanvasNodeGenerationMode): AiConfig {
+    const resolvedModel = resolveModelForCapability(config, node?.metadata?.model, mode);
+    const isWeb = isWebChannelModel(resolvedModel);
+    const webMeta = isWeb ? getWebModelMeta(resolvedModel) : undefined;
+    const webDefaults = webMeta ? defaultWebModelParams(webMeta) : undefined;
+    const uninitializedDefaultSize =
+        isWeb &&
+        !node?.metadata?.imageAspectRatio &&
+        !config.imageAspectRatio &&
+        (!node?.metadata?.size || node.metadata.size === "2048x2048");
+    const defaultWebRatio =
+        webDefaults?.ratio && WEB_AUTO_RATIOS.has(webDefaults.ratio.trim().toLowerCase())
+            ? "auto"
+            : webDefaults?.ratio;
+    const defaultWebScale =
+        webDefaults?.resolution && /^(1k|2k|4k)$/i.test(webDefaults.resolution)
+            ? webDefaults.resolution.toLowerCase()
+            : "1k";
+    const resolvedSize = uninitializedDefaultSize
+        ? mode === "video"
+            ? defaultWebRatio && defaultWebRatio !== "auto"
+                ? computeVideoSize(webDefaults?.size ?? "720p", defaultWebRatio)
+                : "auto"
+            : defaultWebRatio && defaultWebRatio !== "auto"
+              ? computeMediaSize(defaultWebScale, defaultWebRatio)
+              : "auto"
+        : node?.metadata?.size || config.size || defaultConfig.size;
     return {
         ...config,
-        model: resolveModelForCapability(config, node?.metadata?.model, mode),
+        model: resolvedModel,
         reasoningEffort: node?.metadata?.reasoningEffort || config.reasoningEffort || defaultConfig.reasoningEffort,
-        quality: mode === "image" ? imageQualityForModel(resolveModelForCapability(config, node?.metadata?.model, mode), node?.metadata?.quality || config.quality) : config.quality,
-        size: node?.metadata?.size || config.size || defaultConfig.size,
-        imageResolution: node?.metadata?.imageResolution || config.imageResolution,
+        quality: mode === "image" && !isWeb ? imageQualityForModel(resolvedModel, node?.metadata?.quality || config.quality) : node?.metadata?.quality || config.quality,
+        size: resolvedSize,
+        imageAspectRatio: node?.metadata?.imageAspectRatio || config.imageAspectRatio || (uninitializedDefaultSize ? defaultWebRatio : undefined),
+        imageResolution: node?.metadata?.imageResolution || config.imageResolution || (uninitializedDefaultSize ? webDefaults?.resolution : undefined),
+        imageFormat: node?.metadata?.imageFormat || config.imageFormat || (uninitializedDefaultSize ? webDefaults?.imageFormat : undefined),
         background: node?.metadata?.background ?? config.background ?? defaultConfig.background,
+        imageBackground: node?.metadata?.background ?? config.imageBackground ?? config.background,
+        deepThinking: typeof node?.metadata?.deepThinking === "boolean" ? node.metadata.deepThinking : config.deepThinking,
+        smartSearch: typeof node?.metadata?.smartSearch === "boolean" ? node.metadata.smartSearch : config.smartSearch,
+        answerMode: node?.metadata?.answerMode || config.answerMode,
+        forceNewWebSession: node?.metadata?.forceNewWebSession ?? (mode === "text" && getWebModelMeta(resolvedModel)?.siteId === "grok" ? true : config.forceNewWebSession),
         videoSeconds: node?.metadata?.seconds || config.videoSeconds || defaultConfig.videoSeconds,
         vquality: node?.metadata?.vquality || config.vquality || defaultConfig.vquality,
         videoGenerateAudio: node?.metadata?.generateAudio || config.videoGenerateAudio || defaultConfig.videoGenerateAudio,
@@ -155,7 +219,7 @@ export function buildGenerationConfig(config: AiConfig, node: CanvasNodeData | u
 }
 
 export function hasResumableVideoTask(node: CanvasNodeData) {
-    return node.type === CanvasNodeType.Video && Boolean(node.metadata?.videoTaskId) && node.metadata?.videoTaskProvider !== "web" && !node.metadata?.content;
+    return node.type === CanvasNodeType.Video && Boolean(node.metadata?.videoTaskId) && !node.metadata?.content;
 }
 
 export function resetInterruptedGeneration(nodes: CanvasNodeData[], isRunning?: (id: string) => boolean) {
@@ -163,7 +227,7 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[], isRunning?: 
         node.metadata?.status === "loading" && !isRunning?.(node.id)
             ? hasResumableVideoTask(node)
                 ? node
-                : {
+                : restoreGenerationVersion({
                       ...node,
                       metadata: {
                           ...node.metadata,
@@ -174,7 +238,7 @@ export function resetInterruptedGeneration(nodes: CanvasNodeData[], isRunning?: 
                           images: node.metadata.images?.map((image) => (image.status === "loading" ? { ...image, status: "error" as const, generationStage: undefined, errorDetails: i18n.t("canvas.generation.interrupted") } : image)),
                           texts: node.metadata.texts?.map((text) => (text.status === "loading" ? { ...text, status: "error" as const, generationStage: undefined, errorDetails: i18n.t("canvas.generation.interrupted") } : text)),
                       },
-                  }
+                  })
             : node,
     );
 }

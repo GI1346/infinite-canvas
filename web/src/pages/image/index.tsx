@@ -7,6 +7,13 @@ import { useTranslation } from "react-i18next";
 
 import { ImageSettingsPanel } from "@/components/image-settings-panel";
 import { ModelPicker } from "@/components/model-picker";
+import {
+    WebChannelImageControls,
+    buildWebImageMetadataPatch,
+    defaultWebNodeMetadataPatch,
+} from "@/components/canvas/web-channel-param-controls";
+import { getWebModelMeta, isWebChannelModel } from "@/services/web-channels/catalog";
+import { webRunModeOf } from "@/services/web-channels/run-config";
 import { AssetPickerModal, type InsertAssetPayload } from "@/components/canvas/asset-picker-modal";
 import { canvasThemes } from "@/lib/canvas-theme";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
@@ -101,8 +108,11 @@ export default function ImagePage() {
     const agentTaskIdRef = useRef<string | undefined>(undefined);
 
     const model = effectiveConfig.imageModel || effectiveConfig.model;
+    const webMeta = getWebModelMeta(model);
     const canGenerate = Boolean(prompt.trim());
-    const generationCount = Math.max(1, Math.min(10, Number(config.count) || 1));
+    const requestedCount = Math.max(1, Math.min(10, Number(config.count) || 1));
+    const webRun = webMeta?.capability === "image" ? webRunModeOf(webMeta.siteId, webMeta.id, "image", requestedCount) : null;
+    const generationCount = webRun ? Math.max(webRun.calls, webRun.requestedCount) : requestedCount;
 
     useEffect(() => {
         if (!running || !startedAt) return;
@@ -175,12 +185,54 @@ export default function ImagePage() {
         const batchStartedAt = performance.now();
         setStartedAt(batchStartedAt);
 
-        const tasks = Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot));
-
-        const result = await Promise.allSettled(tasks);
+        let result: PromiseSettledResult<GeneratedImage>[];
+        if (webRun && webRun.kind !== "serial") {
+            const batchStarted = performance.now();
+            try {
+                const batchConfig = { ...snapshot.config, count: String(webRun.requestedCount) };
+                const returned = snapshot.references.length
+                    ? await requestEdit(batchConfig, snapshot.text, snapshot.references)
+                    : await requestGeneration(batchConfig, snapshot.text);
+                if (!returned.length) throw new Error(t("imageWorkbench.missingResult"));
+                const storedImages = await Promise.all(
+                    returned.map(async (image) => {
+                        const stored = await uploadImage(image.dataUrl);
+                        return {
+                            id: image.id,
+                            dataUrl: stored.url,
+                            ...(stored.storageKey ? { storageKey: stored.storageKey } : {}),
+                            durationMs: performance.now() - batchStarted,
+                            width: stored.width,
+                            height: stored.height,
+                            bytes: stored.bytes,
+                            mimeType: stored.mimeType,
+                        } satisfies GeneratedImage;
+                    }),
+                );
+                setResults(storedImages.map((image) => ({ id: image.id, status: "success", image })));
+                result = storedImages.map((value) => ({ status: "fulfilled", value }));
+            } catch (error) {
+                const reason = error instanceof Error ? error : new Error(t("workbench.generationFailed"));
+                setResults((prev) => prev.map((item) => ({ ...item, status: "failed", error: reason.message })));
+                result = [{ status: "rejected", reason }];
+            }
+        } else if (webRun && webRun.kind === "serial") {
+            result = [];
+            for (let index = 0; index < generationCount; index += 1) {
+                try {
+                    const value = await runGenerationSlot(index, snapshot);
+                    result.push({ status: "fulfilled", value });
+                } catch (reason) {
+                    result.push({ status: "rejected", reason });
+                }
+            }
+        } else {
+            const tasks = Array.from({ length: generationCount }, (_, index) => runGenerationSlot(index, snapshot));
+            result = await Promise.allSettled(tasks);
+        }
         const successImages = result.filter((item): item is PromiseFulfilledResult<GeneratedImage> => item.status === "fulfilled").map((item) => item.value);
         const successCount = successImages.length;
-        const failCount = generationCount - successCount;
+        const failCount = Math.max(0, result.length - successCount);
         const failed = result.find((item): item is PromiseRejectedResult => item.status === "rejected");
         const error = failed?.reason instanceof Error ? failed.reason.message : failCount ? t("workbench.generationFailed") : undefined;
         if (agentTaskId) updateAgentTask(agentTaskId, { status: successCount ? "succeeded" : "failed", successCount, failCount, error: successCount ? undefined : error });
@@ -551,15 +603,61 @@ export default function ImagePage() {
 function GenerationSettings({ config, model, updateConfig, openConfigDialog }: { config: AiConfig; model: string; updateConfig: UpdateAiConfig; openConfigDialog: (shouldPromptContinue?: boolean) => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const { t } = useTranslation();
+    const webMeta = getWebModelMeta(model);
 
     return (
         <>
             <label className="col-span-2 block min-w-0 sm:col-span-1">
                 <span className="mb-1.5 block text-sm font-semibold sm:mb-2 sm:text-base">{t("workbench.model")}</span>
-                <ModelPicker config={config} value={model} onChange={(value) => updateConfig("imageModel", value)} capability="image" fullWidth onMissingConfig={() => openConfigDialog(false)} />
+                <ModelPicker
+                    config={config}
+                    value={model}
+                    onChange={(value) => {
+                        updateConfig("imageModel", value);
+                        if (isWebChannelModel(value)) {
+                            const patch = defaultWebNodeMetadataPatch(value);
+                            updateConfig("size", String(patch.size || "auto"));
+                            updateConfig("imageAspectRatio", patch.imageAspectRatio);
+                            updateConfig("imageResolution", patch.imageResolution);
+                            updateConfig("quality", String(patch.quality || "auto"));
+                            updateConfig("background", String(patch.background || "auto"));
+                            updateConfig("count", String(patch.count || 1));
+                        }
+                    }}
+                    capability="image"
+                    fullWidth
+                    onMissingConfig={() => openConfigDialog(false)}
+                />
             </label>
             <div className="col-span-2">
-                <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" maxCount={10} />
+                {webMeta?.capability === "image" ? (
+                    <div className="flex flex-wrap items-center gap-2 rounded-xl border border-stone-200 px-3 py-2.5 dark:border-stone-800">
+                        <WebChannelImageControls
+                            meta={webMeta}
+                            ratio={config.imageAspectRatio}
+                            resolution={config.imageResolution}
+                            quality={config.quality}
+                            background={config.background}
+                            count={Number(config.count) || 1}
+                            forceNewWebSession={config.forceNewWebSession}
+                            onChange={(next) => {
+                                const patch = buildWebImageMetadataPatch(next, config.imageAspectRatio ?? "auto", config.imageResolution ?? "1k");
+                                if (patch.size !== undefined) updateConfig("size", patch.size);
+                                if (patch.imageAspectRatio !== undefined) updateConfig("imageAspectRatio", patch.imageAspectRatio);
+                                if (patch.imageResolution !== undefined) updateConfig("imageResolution", patch.imageResolution);
+                                if (patch.quality !== undefined) updateConfig("quality", patch.quality);
+                                if (patch.background !== undefined) updateConfig("background", patch.background);
+                                if (patch.count !== undefined) updateConfig("count", String(patch.count));
+                                if (patch.forceNewWebSession !== undefined) updateConfig("forceNewWebSession", patch.forceNewWebSession);
+                            }}
+                        />
+                        {webMeta.siteId === "yuanbao" && (
+                            <span className="text-xs text-stone-500 dark:text-stone-400">元宝生图固定直出 4 张</span>
+                        )}
+                    </div>
+                ) : (
+                    <ImageSettingsPanel config={config} onConfigChange={(key, value) => updateConfig(key, value)} theme={theme} showTitle={false} className="space-y-4" maxCount={10} />
+                )}
             </div>
         </>
     );

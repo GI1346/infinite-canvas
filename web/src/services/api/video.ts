@@ -7,8 +7,8 @@ import { clampVideoSeconds, computeVideoSize, inferVideoRatio, resolveEffectiveV
 import { getMediaBlob, resolveMediaUrl, uploadMediaFile, type UploadedFile } from "@/services/file-storage";
 import { imageToDataUrl } from "@/services/image-storage";
 import { boolConfig, buildApiUrl, modelOptionName, resolveModelRequestConfig, withLocalProxy, type AiConfig, type ApiCallFormat } from "@/stores/use-config-store";
-import { isWebChannelModel } from "@/services/web-channels/catalog";
-import { runWebChannelVideo } from "@/services/web-channels/bridge";
+import { isWebChannelModel, getWebModelMeta } from "@/services/web-channels/catalog";
+import { isWebVideoTaskHandle, pollExistingWebChannelVideo, runWebChannelVideo } from "@/services/web-channels/bridge";
 import { createAutoDLVideoTask, createRouterApiVideoTask, createS65535VideoTask, createSandVideoTask, pollAutoDLVideoTask, pollRouterApiVideoTask, pollS65535VideoTask, pollSandVideoTask } from "./relay-adapters";
 import type { GenerationStage } from "@/types/canvas";
 import type { ReferenceImage } from "@/types/image";
@@ -18,7 +18,7 @@ type VideoResponse = { id: string; status?: string; error?: { message?: string }
 type ApiVideoResponse = VideoResponse | { code?: number | string; data?: VideoResponse | null; msg?: string; message?: string; error?: { message?: string } };
 type ApiEnvelope<T> = T | { code?: number | string; data?: T | null; msg?: string; message?: string; error?: { message?: string } };
 type RequestOptions = { signal?: AbortSignal; onStageChange?: (stage: GenerationStage) => void };
-type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[] };
+type VideoMediaOptions = RequestOptions & { videos?: ReferenceVideo[]; audios?: ReferenceAudio[]; onTaskIdUpdate?: (taskId: string) => void };
 const apiText = (key: string, options?: Record<string, unknown>) => i18n.t(`apiErrors.${key}`, options);
 
 export type VideoGenerationResult = { blob?: Blob; url?: string; mimeType?: string };
@@ -44,19 +44,50 @@ function aiHeaders(config: AiConfig, contentType?: string) {
     };
 }
 
+export function resolveWebVideoRequest(config: AiConfig, selectedModel: string, references: ReferenceImage[], options?: VideoMediaOptions) {
+    const meta = getWebModelMeta(selectedModel);
+    const rawMode = (config.videoMode || "").trim();
+    const supported = meta?.videoModes?.map((m) => m.value) || [];
+    let effectiveMode: string | undefined;
+    if (rawMode && supported.includes(rawMode)) {
+        effectiveMode = rawMode;
+    } else {
+        const legacy = resolveEffectiveVideoMode(config.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
+        if (legacy === "text") {
+            effectiveMode = supported.includes("text-to-video") ? "text-to-video" : meta?.defaultVideoMode || supported[0] || "text";
+        } else if (legacy === "frames") {
+            effectiveMode = supported.includes("frames") ? "frames" : supported.includes("first-last-frame") ? "first-last-frame" : meta?.defaultVideoMode || supported[0];
+        } else if (legacy === "first" || legacy === "last") {
+            effectiveMode = supported.includes("first-frame") ? "first-frame" : supported.includes("frames") ? "frames" : supported.includes("ingredients") ? "ingredients" : meta?.defaultVideoMode || supported[0];
+        } else {
+            effectiveMode = supported.includes("ingredients") ? "ingredients" : supported.includes("first-frame") ? "first-frame" : meta?.defaultVideoMode || supported[0];
+        }
+    }
+    const isOmni = rawMode === "omni-reference" || effectiveMode === "omni-reference" || rawMode === "ingredients" || effectiveMode === "ingredients";
+    const effectiveReferences =
+        rawMode === "text" || effectiveMode === "text" || effectiveMode === "text-to-video"
+            ? []
+            : !isOmni && (rawMode === "last" || effectiveMode === "first" || effectiveMode === "last" || effectiveMode === "first-frame")
+              ? references.slice(0, 1)
+              : !isOmni && (effectiveMode === "frames" || effectiveMode === "first-last-frame")
+                ? references.slice(0, 2)
+                : references;
+    const effectiveOptions =
+        isOmni || !effectiveMode || effectiveMode === "reference"
+            ? options
+            : { ...options, videos: [], audios: [] };
+    return {
+        effectiveMode: effectiveMode || rawMode || config.videoMode,
+        effectiveReferences,
+        effectiveOptions,
+    };
+}
+
 export async function requestVideoGeneration(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationResult> {
     const selectedModel = (config.model || config.videoModel).trim();
     if (isWebChannelModel(selectedModel)) {
-        const effectiveMode = resolveEffectiveVideoMode(config.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
-        const effectiveReferences =
-            effectiveMode === "text"
-                ? []
-                : effectiveMode === "first" || effectiveMode === "last"
-                  ? references.slice(0, 1)
-                  : effectiveMode === "frames"
-                    ? references.slice(0, 2)
-                    : references;
-        return await runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, options);
+        const { effectiveMode, effectiveReferences, effectiveOptions } = resolveWebVideoRequest(config, selectedModel, references, options);
+        return await runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, effectiveOptions);
     }
     return waitForVideoGenerationTask(config, await createVideoGenerationTask(config, prompt, references, options), options);
 }
@@ -98,23 +129,28 @@ function videoTaskFailed(message: string) {
 export async function createVideoGenerationTask(config: AiConfig, prompt: string, references: ReferenceImage[] = [], options?: VideoMediaOptions): Promise<VideoGenerationTask> {
     const selectedModel = (config.model || config.videoModel).trim();
     if (isWebChannelModel(selectedModel)) {
-        const effectiveMode = resolveEffectiveVideoMode(config.videoMode, references.length, (options?.videos?.length || 0) + (options?.audios?.length || 0));
-        const effectiveReferences =
-            effectiveMode === "text"
-                ? []
-                : effectiveMode === "first" || effectiveMode === "last"
-                  ? references.slice(0, 1)
-                  : effectiveMode === "frames"
-                    ? references.slice(0, 2)
-                    : references;
+        const { effectiveMode, effectiveReferences, effectiveOptions } = resolveWebVideoRequest(config, selectedModel, references, options);
         const id = `web-video-${nanoid()}`;
-        webVideoTaskStates.set(id, { status: "pending" });
-        void runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, options)
+        let activeId = id;
+        const setState = (state: VideoGenerationTaskState) => {
+            webVideoTaskStates.set(id, state);
+            if (activeId !== id) webVideoTaskStates.set(activeId, state);
+        };
+        setState({ status: "pending" });
+        void runWebChannelVideo({ ...config, videoMode: effectiveMode }, selectedModel, prompt, effectiveReferences, {
+            ...effectiveOptions,
+            onTaskSubmitted: (durableId) => {
+                activeId = durableId;
+                const prev = webVideoTaskStates.get(id);
+                if (prev) webVideoTaskStates.set(durableId, prev);
+                options?.onTaskIdUpdate?.(durableId);
+            },
+        })
             .then((result) => {
-                webVideoTaskStates.set(id, { status: "completed", result });
+                setState({ status: "completed", result });
             })
             .catch((error) => {
-                webVideoTaskStates.set(id, {
+                setState({
                     status: "failed",
                     error: error instanceof Error ? error.message : String(error),
                 });
@@ -146,9 +182,24 @@ export async function createVideoGenerationTask(config: AiConfig, prompt: string
 export async function pollVideoGenerationTask(config: AiConfig, task: VideoGenerationTask, options?: RequestOptions): Promise<VideoGenerationTaskState> {
     if (task.provider === "web") {
         const state = webVideoTaskStates.get(task.id);
-        if (!state) return { status: "failed", error: "网页端视频任务状态已过期，请重新生成" };
-        if (state.status !== "pending") webVideoTaskStates.delete(task.id);
-        return state;
+        if (state) {
+            if (state.status !== "pending") webVideoTaskStates.delete(task.id);
+            return state;
+        }
+        if (isWebVideoTaskHandle(task.id)) {
+            try {
+                const result = await pollExistingWebChannelVideo(task.id, options);
+                return { status: "completed", result };
+            } catch (error) {
+                if (error instanceof DOMException && error.name === "AbortError") throw error;
+                const msg = error instanceof Error ? error.message : String(error);
+                if (/超时|timeout|暂未|稍后|请打开项目浏览器/i.test(msg)) {
+                    throw new Error(msg);
+                }
+                return { status: "failed", error: msg };
+            }
+        }
+        return { status: "failed", error: "网页端视频任务尚未完成提交，请重新生成" };
     }
     const requestConfig = resolveModelRequestConfig(config, task.model);
     assertVideoConfig(requestConfig, requestConfig.model);
