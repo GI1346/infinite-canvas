@@ -221,20 +221,22 @@ export async function probeSiteLogin(
     const probeToken = siteId === "deepseek" ? Symbol() : undefined;
     if (probeToken) latestDeepSeekProbes.set(profileKey, probeToken);
 
-    let tabId = existingTabId;
-    if (!tabId) {
-        const liveTabs = await api.listTabs().catch(() => []);
-        tabId = liveTabs.find(
-            (t) => t.siteId === siteId && t.profileKey === profileKey,
-        )?.tabId;
-    }
+    const liveTabs = await api.listTabs().catch(() => []);
+    const tab = liveTabs.find(t => existingTabId ? t.tabId === existingTabId : t.siteId === siteId && t.profileKey === profileKey);
+    const tabId = existingTabId || tab?.tabId;
 
     let result: WebLoginProbeResult;
     if (tabId) {
-        result = await probeSiteLoginViaDom(api, tabId, siteId).catch(() => ({
-            status: "unknown" as const,
-            ...(siteId === "deepseek" ? { detail: "DeepSeek 页面尚未就绪，请稍后重检。" } : {}),
-        }));
+        const wake = tab?.visible !== true;
+        try {
+            // The native acknowledgment follows layout and background focus synchronization.
+            if (wake) await api.setTaskActive({ tabId, active: true });
+            result = await probeSiteLoginViaDom(api, tabId, siteId);
+        } catch {
+            result = { status: "unknown", ...(siteId === "deepseek" ? { detail: "DeepSeek 页面尚未就绪，请稍后重检。" } : {}) };
+        } finally {
+            if (wake) await api.setTaskActive({ tabId, active: false }).catch(() => {});
+        }
     } else if (siteId === "deepseek") {
         result = { status: "unknown", detail: "请打开 DeepSeek 对话页确认登录态。" };
     } else if (siteMeta) {
@@ -490,16 +492,15 @@ async function executeUnifiedTask(opts: {
                     activate: false,
                     profileKey,
                 });
-                let tabLoadedUrl = currentUrl;
-                if (created) {
-                    await waitForPageReady(tabId, 20000, options?.signal);
-                    const tabsAfter = await api.listTabs().catch(() => []);
-                    tabLoadedUrl =
-                        tabsAfter.find((t) => t.tabId === tabId)?.url || siteMeta.url;
-                }
-
-                await api.setTaskActive({ tabId, active: true }).catch(() => {});
                 try {
+                    await api.setTaskActive({ tabId, active: true }).catch(() => {});
+                    let tabLoadedUrl = currentUrl;
+                    if (created) {
+                        await waitForPageReady(tabId, 20000, options?.signal);
+                        const tabsAfter = await api.listTabs().catch(() => []);
+                        tabLoadedUrl =
+                            tabsAfter.find((t) => t.tabId === tabId)?.url || siteMeta.url;
+                    }
                     const dailyName = dailyWebSessionName();
                     const cacheKey = `${profileKey}:${siteId}`;
                     const cached = dailySessionUrlCache.get(cacheKey);
@@ -1015,14 +1016,14 @@ export async function pollExistingWebChannelVideo(
                 url: handle.sessionUrl,
                 profileKey,
             });
-            let loadedUrl = currentUrl;
-            if (created) {
-                await waitForPageReady(tabId, 20000, options?.signal);
-                const tabsAfter = await api.listTabs().catch(() => []);
-                loadedUrl = tabsAfter.find((t) => t.tabId === tabId)?.url || handle.sessionUrl;
-            }
-            await api.setTaskActive({ tabId, active: true }).catch(() => {});
             try {
+                await api.setTaskActive({ tabId, active: true }).catch(() => {});
+                let loadedUrl = currentUrl;
+                if (created) {
+                    await waitForPageReady(tabId, 20000, options?.signal);
+                    const tabsAfter = await api.listTabs().catch(() => []);
+                    loadedUrl = tabsAfter.find((t) => t.tabId === tabId)?.url || handle.sessionUrl;
+                }
                 if (!sameOriginOrSiteUrl(loadedUrl, handle.sessionUrl)) {
                     await api.navigate({ tabId, url: handle.sessionUrl });
                     await waitForPageReady(tabId, 20000, options?.signal);

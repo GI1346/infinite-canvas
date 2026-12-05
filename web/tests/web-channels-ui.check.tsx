@@ -207,6 +207,7 @@ async function main() {
         },
         evalScript: async <T,>({ tabId, script }: { tabId: string; script: string }): Promise<T> => {
             if (script.includes("readyState") && script.includes("hasBody")) {
+                assert.equal(taskToggleCalls.findLast(call => call.tabId === tabId)?.active, true, "Cold-start layout must stay live before the first readiness check");
                 return { href: "https://www.doubao.com/chat/", readyState: "complete", hasBody: true } as T;
             }
             if (script.includes("discover = (pats)")) {

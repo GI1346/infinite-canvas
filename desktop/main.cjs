@@ -132,6 +132,9 @@ else {
     app.commandLine.appendSwitch('disk-cache-dir', path.join(profile, 'Cache'));
     // Avoid UDP/QUIC drops over Clash/WireGuard/TUN VPNs; keep standard TCP TLS.
     app.commandLine.appendSwitch('disable-quic');
+    app.commandLine.appendSwitch('disable-background-timer-throttling');
+    app.commandLine.appendSwitch('disable-backgrounding-occluded-windows');
+    app.commandLine.appendSwitch('disable-renderer-backgrounding');
   } catch (error) {
     storageReady = false;
     dialog.showErrorBox('存储初始化失败', String(error.message || error));
@@ -176,7 +179,7 @@ else {
       if (error.code === 'EADDRINUSE') throw new Error('本机端口 17456 已被占用。请关闭占用该端口的程序后重试，以便继续读取原有画布和配置。', { cause: error });
       throw error;
     });
-    const win = new BrowserWindow({ width: 1440, height: 960, minWidth: 900, minHeight: 650, show: false, title: 'BlinkFlow', icon: path.join(__dirname, 'assets', 'blinkflow.ico'), webPreferences: { preload: path.join(__dirname, 'preload.cjs'), nodeIntegration: false, contextIsolation: true, sandbox: true } });
+    const win = new BrowserWindow({ width: 1440, height: 960, minWidth: 900, minHeight: 650, show: false, title: 'BlinkFlow', icon: path.join(__dirname, 'assets', 'blinkflow.ico'), webPreferences: { preload: path.join(__dirname, 'preload.cjs'), backgroundThrottling: false, nodeIntegration: false, contextIsolation: true, sandbox: true } });
     let clearing = false;
     const trusted = (event) => {
       if (event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || new URL(event.senderFrame.url).origin !== origin) throw new Error('无效的存储操作来源');

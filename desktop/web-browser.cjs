@@ -297,8 +297,13 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
       canGoForward: destroyed ? false : wc.navigationHistory.canGoForward(),
       zoomFactor: destroyed ? 1 : wc.getZoomFactor(),
       activeTasks: tab.activeTasks,
+      visible: layoutState.visible && isOwnerVisible() && layoutState.activeTabId === tab.tabId,
     };
   }
+
+  const isOwnerVisible = () => !win.isDestroyed() && win.isVisible() && !win.isMinimized();
+  const ownerEvents = ['minimize', 'restore', 'show', 'hide'];
+  for (const event of ownerEvents) win.on(event, applyLayout);
 
   function applyLayout() {
     if (win.isDestroyed()) return;
@@ -310,10 +315,11 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
       height: Math.max(validBounds.height, DEFAULT_KEEPALIVE_BOUNDS.height),
     };
 
+    const show = layoutState.visible && isOwnerVisible();
     for (const tab of tabs.values()) {
       if (tab.view.webContents.isDestroyed()) continue;
-      const shouldShow = Boolean(layoutState.visible && layoutState.activeTabId === tab.tabId);
-      const parked = !layoutState.visible && tab.activeTasks > 0;
+      const shouldShow = show && layoutState.activeTabId === tab.tabId;
+      const parked = !shouldShow && tab.activeTasks > 0;
       try {
         if (shouldShow) {
           tab.view.setBounds(validBounds);
@@ -390,7 +396,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
           contextIsolation: true,
           sandbox: true,
           spellcheck: false,
-          backgroundThrottling: true,
+          backgroundThrottling: false,
         },
       });
       const wc = view.webContents;
@@ -791,7 +797,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     else if (action === 'reload') wc.reload();
     else if (action === 'reload-hard') wc.reloadIgnoringCache();
     else if (action === 'stop') wc.stop();
-    else if (action === 'focus') wc.focus();
+    else if (action === 'focus' && isOwnerVisible() && layoutState.visible && layoutState.activeTabId === tab.tabId) wc.focus();
     else if (action === 'zoom') {
       const factor = Math.max(0.5, Math.min(2.0, Number(payload?.zoomFactor) || 1));
       wc.setZoomFactor(factor);
@@ -807,11 +813,6 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     if (!tab || tab.view.webContents.isDestroyed()) return { ok: false };
     const active = Boolean(payload?.active);
     tab.activeTasks = Math.max(0, tab.activeTasks + (active ? 1 : -1));
-    try {
-      tab.view.webContents.setBackgroundThrottling(tab.activeTasks === 0);
-    } catch {
-      // Ignore if unsupported.
-    }
     applyLayout();
     return { ok: true, activeTasks: tab.activeTasks };
   });
@@ -996,6 +997,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
   }
 
   function destroyAll() {
+    for (const event of ownerEvents) win.removeListener(event, applyLayout);
     for (const [captureId, entry] of downloadCaptures.entries()) {
       clearTimeout(entry.timer);
       entry.settled = true;

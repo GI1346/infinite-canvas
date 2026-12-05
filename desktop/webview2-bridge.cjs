@@ -1,4 +1,4 @@
-const { app, ipcMain, screen } = require('electron');
+const { app, ipcMain, screen, powerSaveBlocker } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -61,7 +61,27 @@ function createWebView2BrowserManager({
   const pendingRpc = new Map();
   const downloadCaptures = new Map();
   let lastDipBounds = { x: 0, y: 0, width: 1280, height: 800 };
-  let layoutState = { visible: false, activeTabId: '' };
+  let lastValidPhysicalBounds = { ...lastDipBounds };
+  const layoutState = { visible: false, activeTabId: '' };
+  const isOwnerMinimized = () => !win.isDestroyed() && win.isMinimized();
+  const isOwnerVisible = () => !win.isDestroyed() && win.isVisible() && !isOwnerMinimized();
+  const activeTasksByTab = new Map();
+  let powerBlockerId = null;
+  let layoutTimer = null;
+
+  function syncPowerSaveBlocker() {
+    if (activeTasksByTab.size && powerBlockerId === null) {
+      powerBlockerId = powerSaveBlocker.start('prevent-app-suspension');
+    } else if (!activeTasksByTab.size && powerBlockerId !== null) {
+      if (powerSaveBlocker.isStarted(powerBlockerId)) powerSaveBlocker.stop(powerBlockerId);
+      powerBlockerId = null;
+    }
+  }
+
+  function clearHostTasks() {
+    activeTasksByTab.clear();
+    syncPowerSaveBlocker();
+  }
 
   function emitTabEvent(payload) {
     try {
@@ -84,67 +104,50 @@ function createWebView2BrowserManager({
   }
 
   function dipToPhysicalBounds(bounds) {
+    if (!isOwnerVisible()) return lastValidPhysicalBounds;
     const clean = sanitizeBounds(bounds) || lastDipBounds;
     try {
-      if (!win.isDestroyed()) {
-        const content = win.getContentBounds();
-        const dipRect = {
-          x: Math.round(content.x + clean.x),
-          y: Math.round(content.y + clean.y),
-          width: Math.max(80, Math.round(clean.width)),
-          height: Math.max(80, Math.round(clean.height)),
-        };
-        if (typeof screen.dipToScreenRect === 'function') {
-          const phys = screen.dipToScreenRect(win, dipRect);
-          return {
-            x: Math.round(phys.x),
-            y: Math.round(phys.y),
-            width: Math.max(80, Math.round(phys.width)),
-            height: Math.max(80, Math.round(phys.height)),
-          };
-        }
-        const scale = getScaleFactor();
-        return {
-          x: Math.round(dipRect.x * scale),
-          y: Math.round(dipRect.y * scale),
-          width: Math.max(80, Math.round(dipRect.width * scale)),
-          height: Math.max(80, Math.round(dipRect.height * scale)),
+      const content = win.getContentBounds();
+      if (!(content.x > -10000 && content.y > -10000 && content.width >= 80 && content.height >= 80)) return lastValidPhysicalBounds;
+      const dip = { x: content.x + clean.x, y: content.y + clean.y, width: clean.width, height: clean.height };
+      const scale = typeof screen.dipToScreenRect === 'function' ? 1 : getScaleFactor();
+      const phys = typeof screen.dipToScreenRect === 'function' ? screen.dipToScreenRect(win, dip) : dip;
+      if ([phys.x, phys.y, phys.width, phys.height].every(Number.isFinite)) {
+        lastValidPhysicalBounds = {
+          x: Math.round(phys.x * scale), y: Math.round(phys.y * scale),
+          width: Math.max(80, Math.round(phys.width * scale)), height: Math.max(80, Math.round(phys.height * scale)),
         };
       }
     } catch {}
-    const scale = getScaleFactor();
-    return {
-      x: Math.round(clean.x * scale),
-      y: Math.round(clean.y * scale),
-      width: Math.max(80, Math.round(clean.width * scale)),
-      height: Math.max(80, Math.round(clean.height * scale)),
-    };
+    return lastValidPhysicalBounds;
   }
+
+  const layoutPayload = () => ({
+    visible: layoutState.visible && isOwnerVisible(),
+    ownerMinimized: isOwnerMinimized(),
+    activeTabId: layoutState.activeTabId,
+    bounds: dipToPhysicalBounds(lastDipBounds),
+  });
 
   function pushCurrentLayout() {
-    if (!child || win.isDestroyed()) return;
-    const effectiveVisible = Boolean(layoutState.visible && !win.isMinimized());
-    void rpc('setLayout', {
-      visible: effectiveVisible,
-      activeTabId: layoutState.activeTabId,
-      bounds: dipToPhysicalBounds(lastDipBounds),
-    }).catch(() => {});
+    if (child && !win.isDestroyed()) void rpc('setLayout', layoutPayload()).catch(() => {});
   }
 
-  const onWinGeometryChange = () => {
-    if (layoutState.visible) pushCurrentLayout();
-  };
-  const onWinVisibilityChange = () => {
+  const onWinGeometryChange = () => { if (layoutState.visible) pushCurrentLayout(); };
+  const onWinHidden = () => { clearTimeout(layoutTimer); pushCurrentLayout(); };
+  const onWinShown = () => {
     pushCurrentLayout();
+    clearTimeout(layoutTimer);
+    layoutTimer = setTimeout(pushCurrentLayout, 80);
   };
   win.on('move', onWinGeometryChange);
   win.on('resize', onWinGeometryChange);
   win.on('maximize', onWinGeometryChange);
   win.on('unmaximize', onWinGeometryChange);
-  win.on('minimize', onWinVisibilityChange);
-  win.on('restore', onWinVisibilityChange);
-  win.on('show', onWinVisibilityChange);
-  win.on('hide', onWinVisibilityChange);
+  win.on('minimize', onWinHidden);
+  win.on('restore', onWinShown);
+  win.on('show', onWinShown);
+  win.on('hide', onWinHidden);
 
   function getParentHwndString() {
     try {
@@ -288,7 +291,7 @@ function createWebView2BrowserManager({
           reject(err);
         }
         failAllPending('WebView2 宿主进程异常退出');
-        if (child === proc) { child = null; readyPromise = null; }
+        if (child === proc) { child = null; readyPromise = null; clearHostTasks(); }
       });
 
       proc.on('exit', () => {
@@ -298,7 +301,7 @@ function createWebView2BrowserManager({
           reject(new Error('WebView2 宿主进程已提前退出'));
         }
         failAllPending('WebView2 宿主进程已退出');
-        if (child === proc) { child = null; readyPromise = null; }
+        if (child === proc) { child = null; readyPromise = null; clearHostTasks(); }
       });
     });
     return readyPromise;
@@ -341,7 +344,7 @@ function createWebView2BrowserManager({
       url: safeUrl,
       siteId: String(p.siteId || ''),
       profileKey: sanitizeProfileKey(p.profileKey || (p.siteId ? `${p.siteId}-default` : 'default')),
-      activate: Boolean(p.activate),
+      activate: Boolean(p.activate && isOwnerVisible()),
       bounds: dipToPhysicalBounds(p.bounds),
     }, 60000);
   });
@@ -350,6 +353,8 @@ function createWebView2BrowserManager({
     trusted(event);
     const tabId = String(payload?.tabId || '');
     if (layoutState.activeTabId === tabId) layoutState.activeTabId = '';
+    activeTasksByTab.delete(tabId);
+    syncPowerSaveBlocker();
     if (!child) return { ok: true };
     return await rpc('closeTab', { tabId });
   });
@@ -369,11 +374,7 @@ function createWebView2BrowserManager({
       if (parsed) lastDipBounds = parsed;
     }
     if (!child && !layoutState.visible) return { ok: true };
-    return await rpc('setLayout', {
-      visible: layoutState.visible,
-      activeTabId: layoutState.activeTabId,
-      bounds: dipToPhysicalBounds(lastDipBounds),
-    });
+    return await rpc('setLayout', layoutPayload());
   });
 
   ipcMain.handle('browser:navigate', async (event, payload) => {
@@ -386,6 +387,7 @@ function createWebView2BrowserManager({
     trusted(event);
     const action = String(payload?.action || '');
     const tabId = String(payload?.tabId || '');
+    if (action === 'focus' && !isOwnerVisible()) return { ok: false };
     if (action === 'zoom') {
       return await rpc('setZoom', { tabId, zoomFactor: Number(payload?.zoomFactor) || 1 });
     }
@@ -396,8 +398,17 @@ function createWebView2BrowserManager({
     trusted(event);
     const tabId = String(payload?.tabId || '');
     const active = Boolean(payload?.active);
-    if (!child || !tabId) return { ok: true, activeTasks: active ? 1 : 0 };
-    return await rpc('setTaskActive', { tabId, active }, 15000).catch(() => ({ ok: true, activeTasks: 0 }));
+    if (!child || !tabId) return { ok: false, activeTasks: 0 };
+    const count = Math.max(0, (activeTasksByTab.get(tabId) || 0) + (active ? 1 : -1));
+    if (count) activeTasksByTab.set(tabId, count);
+    else activeTasksByTab.delete(tabId);
+    syncPowerSaveBlocker();
+    const result = await rpc('setTaskActive', { tabId, active }, 15000);
+    if (!result.ok) {
+      activeTasksByTab.delete(tabId);
+      syncPowerSaveBlocker();
+    }
+    return result;
   });
 
   ipcMain.handle('browser:eval', async (event, payload) => {
@@ -546,26 +557,22 @@ function createWebView2BrowserManager({
 
   function hideAll() {
     layoutState.visible = false;
-    if (child) {
-      void rpc('setLayout', {
-        visible: false,
-        activeTabId: layoutState.activeTabId,
-        bounds: dipToPhysicalBounds(lastDipBounds),
-      }).catch(() => {});
-    }
+    pushCurrentLayout();
   }
 
   function destroyAll() {
+    clearTimeout(layoutTimer);
+    clearHostTasks();
     try {
       if (!win.isDestroyed()) {
         win.removeListener('move', onWinGeometryChange);
         win.removeListener('resize', onWinGeometryChange);
         win.removeListener('maximize', onWinGeometryChange);
         win.removeListener('unmaximize', onWinGeometryChange);
-        win.removeListener('minimize', onWinVisibilityChange);
-        win.removeListener('restore', onWinVisibilityChange);
-        win.removeListener('show', onWinVisibilityChange);
-        win.removeListener('hide', onWinVisibilityChange);
+        win.removeListener('minimize', onWinHidden);
+        win.removeListener('restore', onWinShown);
+        win.removeListener('show', onWinShown);
+        win.removeListener('hide', onWinHidden);
       }
     } catch {}
     for (const [captureId, entry] of downloadCaptures.entries()) {

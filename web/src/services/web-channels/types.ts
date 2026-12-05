@@ -32,6 +32,7 @@ export type WebBrowserTabSnapshot = {
     canGoForward: boolean;
     zoomFactor: number;
     activeTasks: number;
+    visible?: boolean;
 };
 
 export type WebBrowserTabEvent = {

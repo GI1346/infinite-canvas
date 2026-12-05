@@ -27,10 +27,12 @@ namespace BlinkFlowWebView2Host
         public const int GWLP_HWNDPARENT = -8;
         public const int SW_HIDE = 0;
         public const int SW_SHOWNA = 8;
+        public const int SW_SHOWNOACTIVATE = 4;
         public const uint SWP_NOACTIVATE = 0x0010;
         public const uint SWP_SHOWWINDOW = 0x0040;
         public const uint SWP_NOZORDER = 0x0004;
         public static readonly IntPtr HWND_TOP = IntPtr.Zero;
+        public static readonly IntPtr HWND_BOTTOM = new IntPtr(1);
         public static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
 
         [DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW", SetLastError = true)]
@@ -47,7 +49,45 @@ namespace BlinkFlowWebView2Host
 
         [DllImport("user32.dll")]
         public static extern bool SetProcessDPIAware();
+
+        [DllImport("user32.dll")]
+        public static extern bool IsIconic(IntPtr hWnd);
+
+        [DllImport("user32.dll")]
+        public static extern bool IsWindowVisible(IntPtr hWnd);
     }
+
+    sealed class TabHostForm : Form
+    {
+        public TabHostForm()
+        {
+            FormBorderStyle = FormBorderStyle.None;
+            ShowInTaskbar = false;
+            MinimizeBox = MaximizeBox = ControlBox = false;
+            StartPosition = FormStartPosition.Manual;
+            BackColor = Color.FromArgb(20, 23, 28);
+            Bounds = new Rectangle(0, 0, 1280, 800);
+        }
+
+        protected override bool ShowWithoutActivation { get { return true; } }
+
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                CreateParams cp = base.CreateParams;
+                // Borderless owned tool popup: stays strictly above Electron's DirectComposition GPU surface,
+                // tracks owner Z-order on Alt+Tab/minimize, and never shows a duplicate taskbar icon.
+                cp.Style = (cp.Style | NativeMethods.WS_POPUP | NativeMethods.WS_CLIPCHILDREN | NativeMethods.WS_CLIPSIBLINGS)
+                    & ~(NativeMethods.WS_CAPTION | NativeMethods.WS_THICKFRAME);
+                cp.ExStyle |= NativeMethods.WS_EX_TOOLWINDOW;
+                return cp;
+            }
+        }
+
+    }
+
+    enum TabLayoutMode { HiddenIdle, Foreground, BackgroundParked }
 
     sealed class TabState
     {
@@ -55,6 +95,12 @@ namespace BlinkFlowWebView2Host
         public string SiteId;
         public string ProfileKey;
         public WebView2 Control;
+        public TabHostForm Window;
+        public TabLayoutMode LayoutMode;
+        public IntPtr AppliedOwner;
+        public Rectangle LastAppliedRect;
+        public bool FocusEmulated;
+        public Task FocusUpdate = Task.FromResult(true);
         public CoreWebView2Environment Env;
         public bool Ready;
         public Task ReadyTask;
@@ -100,6 +146,8 @@ namespace BlinkFlowWebView2Host
         private readonly List<PendingDownload> _pendingDownloads = new List<PendingDownload>();
 
         private bool _layoutVisible;
+        private bool _ownerMinimized;
+        private const string WebView2BrowserArgs = "--disable-quic --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding --disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling,ThrottleDisplayNoneAndVisibilityNoneCrossOriginIframes";
         private string _activeTabId = "";
         private Rectangle _layoutBounds = new Rectangle(0, 0, 1280, 800);
 
@@ -148,27 +196,9 @@ namespace BlinkFlowWebView2Host
             Bounds = new Rectangle(0, 0, 1280, 800);
         }
 
-        protected override CreateParams CreateParams
-        {
-            get
-            {
-                CreateParams cp = base.CreateParams;
-                // Borderless owned tool popup: stays strictly above Electron's DirectComposition GPU surface,
-                // tracks owner Z-order on Alt+Tab/minimize, and never shows a duplicate taskbar icon.
-                cp.Style = (cp.Style | NativeMethods.WS_POPUP | NativeMethods.WS_CLIPCHILDREN | NativeMethods.WS_CLIPSIBLINGS)
-                    & ~(NativeMethods.WS_CAPTION | NativeMethods.WS_THICKFRAME);
-                cp.ExStyle |= NativeMethods.WS_EX_TOOLWINDOW;
-                return cp;
-            }
-        }
-
         protected override void OnHandleCreated(EventArgs e)
         {
             base.OnHandleCreated(e);
-            if (_parentHwnd != IntPtr.Zero)
-            {
-                NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, _parentHwnd);
-            }
             NativeMethods.ShowWindow(Handle, NativeMethods.SW_HIDE);
             EmitEvent("ready", new Dictionary<string, object> { { "engine", "webview2" } });
         }
@@ -215,7 +245,7 @@ namespace BlinkFlowWebView2Host
                 { "canGoForward", tab.CanGoForward },
                 { "zoomFactor", tab.ZoomFactor },
                 { "activeTasks", tab.ActiveTasks },
-                { "visible", _layoutVisible && string.Equals(_activeTabId, tab.TabId, StringComparison.Ordinal) }
+                { "visible", tab.LayoutMode == TabLayoutMode.Foreground && NativeMethods.IsWindowVisible(tab.Window.Handle) }
             };
         }
 
@@ -374,7 +404,7 @@ namespace BlinkFlowWebView2Host
                     WebView2 probeWv = null;
                     try
                     {
-                        CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions("--disable-quic");
+                        CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions(WebView2BrowserArgs);
                         CoreWebView2Environment legacyEnv = await CoreWebView2Environment.CreateAsync(null, legacyDir, opts);
                         probeWv = new WebView2();
                         probeWv.Bounds = new Rectangle(0, 0, 80, 80);
@@ -431,94 +461,99 @@ namespace BlinkFlowWebView2Host
 
             string userDataDir = Path.Combine(_webBrowserRoot, "wv2-" + safe);
             Directory.CreateDirectory(userDataDir);
-            CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions("--disable-quic");
+            CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions(WebView2BrowserArgs);
             Task<CoreWebView2Environment> task = CoreWebView2Environment.CreateAsync(null, userDataDir, opts);
             _envTasks[safe] = task;
             return task;
         }
 
-        private TabState FirstActiveTaskTab()
+        // Test entry points are compiled in-process; no test-only RPC is exposed in production.
+        internal IEnumerable<TabState> GetTabsForTest() { return _tabs.Values; }
+        internal IEnumerable<WebView2> GetTabWebViews()
         {
-            TabState activeTab = null;
-            if (!string.IsNullOrEmpty(_activeTabId))
-            {
-                TabState current;
-                if (_tabs.TryGetValue(_activeTabId, out current) && current.ActiveTasks > 0 && current.Control != null && !current.Control.IsDisposed)
-                {
-                    return current;
-                }
-            }
-            foreach (KeyValuePair<string, TabState> kv in _tabs)
-            {
-                if (kv.Value.ActiveTasks > 0 && kv.Value.Control != null && !kv.Value.Control.IsDisposed)
-                {
-                    activeTab = kv.Value;
-                    break;
-                }
-            }
-            return activeTab;
+            foreach (TabState tab in _tabs.Values) yield return tab.Control;
         }
 
-        private void SyncLayout()
+        private static Point ComputeOffscreenOrigin(int slot)
         {
-            int w = Math.Max(80, _layoutBounds.Width);
-            int h = Math.Max(80, _layoutBounds.Height);
-            int x = _layoutBounds.X;
-            int y = _layoutBounds.Y;
-            TabState parkedTab = _layoutVisible ? null : FirstActiveTaskTab();
-            bool parked = parkedTab != null;
+            Rectangle screen = SystemInformation.VirtualScreen;
+            return new Point(screen.Left - 3200, screen.Top + (slot % 8) * 48);
+        }
 
-            if (_layoutVisible && !string.IsNullOrEmpty(_activeTabId) && _tabs.ContainsKey(_activeTabId))
+        private static async Task SyncTabFocusAsync(TabState tab, Task previous)
+        {
+            await previous;
+            if (!tab.Ready || tab.Control.IsDisposed) return;
+            bool enabled = tab.LayoutMode == TabLayoutMode.BackgroundParked;
+            if (tab.FocusEmulated == enabled) return;
+            try
             {
-                if (_parentHwnd != IntPtr.Zero)
-                {
-                    NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, _parentHwnd);
-                }
-                NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOP, x, y, w, h, NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNA);
+                await tab.Control.CoreWebView2.CallDevToolsProtocolMethodAsync("Emulation.setFocusEmulationEnabled", enabled ? "{\"enabled\":true}" : "{\"enabled\":false}");
+                tab.FocusEmulated = enabled;
             }
-            else if (parked)
-            {
-                if (_parentHwnd != IntPtr.Zero)
-                {
-                    NativeMethods.SetWindowLongPtr(Handle, NativeMethods.GWLP_HWNDPARENT, _parentHwnd);
-                }
-                // Offscreen keep-alive parking (matches desktop browser_view_placement):
-                // Real compositor surface stays live at 1280x800 without stealing focus or obscuring UI,
-                // so CDP mouse, drag-drop, hover buttons, and file-chooser interception work while panel is closed.
-                NativeMethods.SetWindowPos(Handle, NativeMethods.HWND_TOP, -1281, 0, 1280, 800, NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
-                NativeMethods.ShowWindow(Handle, NativeMethods.SW_SHOWNA);
-            }
-            else
-            {
-                NativeMethods.ShowWindow(Handle, NativeMethods.SW_HIDE);
-            }
+            catch { }
+        }
 
-            foreach (KeyValuePair<string, TabState> kv in _tabs)
+        private Task SyncLayoutAsync()
+        {
+            bool ownerAvailable = !_ownerMinimized && (_parentHwnd == IntPtr.Zero ||
+                (NativeMethods.IsWindowVisible(_parentHwnd) && !NativeMethods.IsIconic(_parentHwnd)));
+            var focusUpdates = new List<Task>();
+            int parkSlot = 0;
+            foreach (TabState tab in _tabs.Values)
             {
-                TabState tab = kv.Value;
-                if (tab.Control == null || tab.Control.IsDisposed) continue;
-                bool active = _layoutVisible
-                    ? string.Equals(tab.TabId, _activeTabId, StringComparison.Ordinal)
-                    : (parked && tab == parkedTab);
-                if (_layoutVisible)
+                if (tab.Window.IsDisposed) continue;
+                bool foreground = ownerAvailable && _layoutVisible && tab.TabId == _activeTabId;
+                bool parked = !foreground && tab.ActiveTasks > 0;
+                var mode = foreground ? TabLayoutMode.Foreground : parked ? TabLayoutMode.BackgroundParked : TabLayoutMode.HiddenIdle;
+                IntPtr hwnd = tab.Window.Handle;
+                IntPtr owner = foreground ? _parentHwnd : IntPtr.Zero;
+                if (owner != tab.AppliedOwner)
                 {
-                    tab.Control.Bounds = new Rectangle(0, 0, w, h);
-                    tab.Control.Visible = active;
-                    if (active) tab.Control.BringToFront();
+                    NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWLP_HWNDPARENT, owner);
+                    tab.AppliedOwner = owner;
                 }
-                else if (parked)
+                bool visible = NativeMethods.IsWindowVisible(hwnd);
+                if (mode == TabLayoutMode.HiddenIdle)
                 {
-                    tab.Control.Bounds = new Rectangle(0, 0, 1280, 800);
-                    tab.Control.Visible = active;
-                    if (active) tab.Control.BringToFront();
+                    if (tab.Window.Visible) tab.Window.Hide();
+                    if (visible) NativeMethods.ShowWindow(hwnd, NativeMethods.SW_HIDE);
                 }
                 else
                 {
-                    tab.Control.Bounds = new Rectangle(0, 0, Math.Max(1024, w), Math.Max(720, h));
-                    tab.Control.Visible = true;
+                    Rectangle rect = foreground ? _layoutBounds : new Rectangle(ComputeOffscreenOrigin(parkSlot++), new Size(1280, 800));
+                    bool iconic = NativeMethods.IsIconic(hwnd);
+                    if (!visible || iconic || rect != tab.LastAppliedRect || mode != tab.LayoutMode)
+                    {
+                        if (iconic) NativeMethods.ShowWindow(hwnd, NativeMethods.SW_SHOWNOACTIVATE);
+                        NativeMethods.SetWindowPos(hwnd, foreground ? NativeMethods.HWND_TOP : NativeMethods.HWND_BOTTOM,
+                            rect.X, rect.Y, rect.Width, rect.Height, NativeMethods.SWP_NOACTIVATE | NativeMethods.SWP_SHOWWINDOW);
+                        if (!tab.Window.Visible)
+                        {
+                            tab.Window.Show();
+                            // WinForms assigns a hidden owner on Show() for non-taskbar forms.
+                            NativeMethods.SetWindowLongPtr(hwnd, NativeMethods.GWLP_HWNDPARENT, owner);
+                        }
+                        NativeMethods.ShowWindow(hwnd, foreground ? NativeMethods.SW_SHOWNA : NativeMethods.SW_SHOWNOACTIVATE);
+                        tab.LastAppliedRect = rect;
+                    }
+                }
+                tab.LayoutMode = mode;
+                if (tab.Ready && (!tab.FocusUpdate.IsCompleted || tab.FocusEmulated != parked))
+                {
+                    tab.FocusUpdate = SyncTabFocusAsync(tab, tab.FocusUpdate);
+                    focusUpdates.Add(tab.FocusUpdate);
                 }
             }
+            return Task.WhenAll(focusUpdates);
+        }
+
+        private static async Task DisposeTabAsync(TabState tab)
+        {
+            tab.LayoutMode = TabLayoutMode.HiddenIdle;
+            tab.Window.Hide();
+            await SyncTabFocusAsync(tab, tab.FocusUpdate);
+            tab.Window.Dispose(); // The WebView2 belongs to this form for its whole lifetime.
         }
 
         private async Task<TabState> EnsureTabAsync(Dictionary<string, object> p)
@@ -536,10 +571,11 @@ namespace BlinkFlowWebView2Host
             if (!_tabs.TryGetValue(tabId, out tab) || tab.Control == null || tab.Control.IsDisposed)
             {
                 CoreWebView2Environment env = await GetOrCreateEnvAsync(profileKey);
-                WebView2 wv = new WebView2();
-                wv.Bounds = new Rectangle(0, 0, Math.Max(1024, _layoutBounds.Width), Math.Max(720, _layoutBounds.Height));
-                wv.DefaultBackgroundColor = Color.FromArgb(20, 23, 28);
-                Controls.Add(wv);
+                TabHostForm window = new TabHostForm();
+                NativeMethods.SetWindowLongPtr(window.Handle, NativeMethods.GWLP_HWNDPARENT, IntPtr.Zero);
+                NativeMethods.ShowWindow(window.Handle, NativeMethods.SW_HIDE);
+                WebView2 wv = new WebView2 { Dock = DockStyle.Fill, DefaultBackgroundColor = Color.FromArgb(20, 23, 28) };
+                window.Controls.Add(wv);
 
                 tab = new TabState
                 {
@@ -547,6 +583,7 @@ namespace BlinkFlowWebView2Host
                     SiteId = siteId,
                     ProfileKey = profileKey,
                     Control = wv,
+                    Window = window,
                     Env = env,
                     LastUrl = url
                 };
@@ -564,11 +601,14 @@ namespace BlinkFlowWebView2Host
                     }
                     WireTabEvents(tab);
                     tab.Ready = true;
+                    await SyncLayoutAsync();
                     tcs.TrySetResult(true);
                 }
                 catch (Exception ex)
                 {
                     tcs.TrySetException(ex);
+                    _tabs.Remove(tabId);
+                    window.Dispose();
                     throw;
                 }
 
@@ -586,12 +626,12 @@ namespace BlinkFlowWebView2Host
                 }
             }
 
-            if (activate)
+            if (activate && !_ownerMinimized && (_parentHwnd == IntPtr.Zero || !NativeMethods.IsIconic(_parentHwnd)))
             {
                 _activeTabId = tab.TabId;
                 _layoutVisible = true;
             }
-            SyncLayout();
+            await SyncLayoutAsync();
             return tab;
         }
 
@@ -629,6 +669,7 @@ namespace BlinkFlowWebView2Host
         private void WireTabEvents(TabState tab)
         {
             CoreWebView2 core = tab.Control.CoreWebView2;
+            try { core.MemoryUsageTargetLevel = CoreWebView2MemoryUsageTargetLevel.Normal; } catch { }
             core.Settings.AreDefaultContextMenusEnabled = true;
             core.Settings.AreDevToolsEnabled = false;
             core.Settings.IsStatusBarEnabled = false;
@@ -1543,11 +1584,10 @@ namespace BlinkFlowWebView2Host
                         if (string.Equals(_activeTabId, tabId, StringComparison.Ordinal)) _activeTabId = "";
                         try
                         {
-                            Controls.Remove(tab.Control);
-                            tab.Control.Dispose();
+                            await DisposeTabAsync(tab);
                         }
                         catch { }
-                        SyncLayout();
+                        await SyncLayoutAsync();
                         EmitEvent("tab-event", new Dictionary<string, object> { { "type", "closed" }, { "tabId", tabId } });
                     }
                     result = new Dictionary<string, object> { { "ok", true } };
@@ -1555,10 +1595,11 @@ namespace BlinkFlowWebView2Host
                 else if (method == "setLayout")
                 {
                     _layoutVisible = GetBool(p, "visible", false);
+                    _ownerMinimized = GetBool(p, "ownerMinimized", _ownerMinimized);
                     string nextActive = GetString(p, "activeTabId", null);
                     if (nextActive != null) _activeTabId = nextActive;
                     ApplyBoundsFromDict(p);
-                    SyncLayout();
+                    await SyncLayoutAsync();
                     result = new Dictionary<string, object> { { "ok", true } };
                 }
                 else if (method == "navigate")
@@ -1581,7 +1622,7 @@ namespace BlinkFlowWebView2Host
                     else if (action == "reload") core.Reload();
                     else if (action == "reload-hard") await core.CallDevToolsProtocolMethodAsync("Page.reload", "{\"ignoreCache\":true}");
                     else if (action == "stop") core.Stop();
-                    else if (action == "focus") tab.Control.Focus();
+                    else if (action == "focus" && tab.LayoutMode == TabLayoutMode.Foreground) tab.Control.Focus();
                     result = SnapshotTab(tab);
                 }
                 else if (method == "setTaskActive")
@@ -1592,7 +1633,7 @@ namespace BlinkFlowWebView2Host
                     if (_tabs.TryGetValue(tabId, out tab) && tab.Control != null && !tab.Control.IsDisposed)
                     {
                         tab.ActiveTasks = Math.Max(0, tab.ActiveTasks + (active ? 1 : -1));
-                        SyncLayout();
+                        await SyncLayoutAsync();
                         result = new Dictionary<string, object> { { "ok", true }, { "activeTasks", tab.ActiveTasks } };
                     }
                     else
@@ -1691,7 +1732,7 @@ namespace BlinkFlowWebView2Host
             }
         }
 
-        public void CloseAllAndExit()
+        public async void CloseAllAndExit()
         {
             try
             {
@@ -1700,11 +1741,12 @@ namespace BlinkFlowWebView2Host
                     try { _popups[i].Close(); } catch { }
                 }
                 _popups.Clear();
-                foreach (KeyValuePair<string, TabState> kv in _tabs)
-                {
-                    try { kv.Value.Control.Dispose(); } catch { }
-                }
+                var tabs = new List<TabState>(_tabs.Values);
                 _tabs.Clear();
+                foreach (TabState tab in tabs)
+                {
+                    try { await DisposeTabAsync(tab); } catch { }
+                }
                 foreach (KeyValuePair<string, WebView2> kv in _cookieProbes)
                 {
                     try { kv.Value.Dispose(); } catch { }

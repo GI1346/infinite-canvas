@@ -26,8 +26,7 @@ namespace BlinkFlowWebView2Host {
             var handle = form.Handle;
             var timer = new System.Windows.Forms.Timer { Interval = 30 };
             timer.Tick += (s, e) => {
-                foreach (Control control in form.Controls) {
-                    var web = control as WebView2;
+                foreach (WebView2 web in form.GetTabWebViews()) {
                     if (web == null || web.CoreWebView2 == null) continue;
                     timer.Stop();
                     web.CoreWebView2.NavigationCompleted += (o, n) => io.WriteLine("{\"event\":\"fixture-loaded\"}");
