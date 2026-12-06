@@ -13,6 +13,7 @@ type InfiniteCanvasProps = {
     tool: "select" | "pan";
     onViewportChange: (viewport: ViewportTransform) => void;
     onCanvasMouseDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
+    canStartSelectionDrag?: (event: React.PointerEvent<HTMLDivElement>) => boolean;
     onCanvasDeselect?: () => void;
     onCanvasContextMenu?: (event: React.MouseEvent<HTMLDivElement>) => void;
     onConnectionCutStart?: (event: React.PointerEvent<HTMLDivElement>) => boolean;
@@ -22,7 +23,7 @@ type InfiniteCanvasProps = {
     children: React.ReactNode;
 };
 
-export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange, onCanvasMouseDown, onCanvasDeselect, onCanvasContextMenu, onConnectionCutStart, isCuttingConnections = false, onDrop, overlay, children }: InfiniteCanvasProps) {
+export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange, onCanvasMouseDown, canStartSelectionDrag, onCanvasDeselect, onCanvasContextMenu, onConnectionCutStart, isCuttingConnections = false, onDrop, overlay, children }: InfiniteCanvasProps) {
     const colorTheme = useThemeStore((state) => state.theme);
     const theme = canvasThemes[colorTheme];
     const background = useThemeStore((state) => state.canvasBackgrounds[colorTheme]) || theme.canvas.background;
@@ -78,8 +79,9 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
     };
     const [isSpacePressed, setIsSpacePressed] = useState(false);
     const [isPanning, setIsPanning] = useState(false);
-    // 切断连线改成 Ctrl+Alt 一起按：单独按 Ctrl 太容易在缩放、框选时误触。
+    // 切断连线改成 Ctrl+Alt 一起按：单独按 Ctrl 用于框选，避免误触。
     const [cutReady, setCutReady] = useState(false);
+    const [marqueeReady, setMarqueeReady] = useState(false);
 
     useLayoutEffect(() => {
         if (panState.current.isPanning) return;
@@ -121,6 +123,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
         };
         const handleKeyDown = (event: KeyboardEvent) => {
             setCutReady(event.ctrlKey && event.altKey);
+            setMarqueeReady((event.ctrlKey || event.metaKey) && !event.altKey && !spaceRef.current);
             if (event.code !== "Space" || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || (!spaceRef.current && !isCanvasKeyTarget(event.target))) return;
             if (isTextEditing(event.target) || isTextEditing(document.activeElement)) {
                 spaceRef.current = false; typingSpaceRef.current = false; setIsSpacePressed(false);
@@ -131,10 +134,12 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
             if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
             spaceRef.current = true;
             setIsSpacePressed(true);
+            setMarqueeReady(false);
         };
 
         const handleKeyUp = (event: KeyboardEvent) => {
             setCutReady(event.ctrlKey && event.altKey);
+            setMarqueeReady((event.ctrlKey || event.metaKey) && !event.altKey && !spaceRef.current);
             if (event.code !== "Space") return;
             if (spaceRef.current) captureSpace(event);
             typingSpaceRef.current = false;
@@ -144,6 +149,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
 
         const handleBlur = () => {
             setCutReady(false);
+            setMarqueeReady(false);
             const wasPanning = panState.current.isPanning;
             const hadWheelFrame = wheelCommitRef.current;
             spaceRef.current = false;
@@ -191,37 +197,21 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
             scheduleFrame();
         };
 
-        // Ctrl / Cmd + 滚轮：无论光标停在面板哪个位置，都缩放画布。
-        if (event.ctrlKey || event.metaKey) {
-            event.preventDefault();
-            event.stopPropagation();
-            const factor = wheelZoomFactor(event.deltaY);
-            const newScale = Math.min(Math.max(current.k * factor, 0.05), 5);
-            const rect = containerRef.current?.getBoundingClientRect();
-            if (!rect) return;
-            const mouseX = event.clientX - rect.left;
-            const mouseY = event.clientY - rect.top;
-            const worldX = (mouseX - current.x) / current.k;
-            const worldY = (mouseY - current.y) / current.k;
-            commit({ x: mouseX - worldX * newScale, y: mouseY - worldY * newScale, k: newScale });
-            return;
-        }
-
-        // Shift + 滚轮：无论光标停在面板哪个位置，都左右平移画布（兼容 Windows 下产生 deltaX 或 deltaY）。
-        if (event.shiftKey) {
-            event.preventDefault();
-            event.stopPropagation();
-            const horizontal = Math.abs(event.deltaX) > Math.abs(event.deltaY) ? event.deltaX : event.deltaY;
-            commit({ ...current, x: current.x - horizontal });
-            return;
-        }
-
-        // 单独滚轮：只有「已激活且自身有纵向滚动条」的输入框、或节点内数据滚动区才让给原生滚动。
-        if (focusedScrollableEditor(target) || nodeScrollArea(target)) return;
+        // 滚轮缩放（含 Ctrl / Cmd + 滚轮及双指捏合）：以光标所在世界坐标为中心缩放。
+        // 未按 Ctrl / Cmd 时，已激活且有滚动条的输入框、或节点内数据滚动区保留原生滚动。
+        if (!(event.ctrlKey || event.metaKey) && (focusedScrollableEditor(target) || nodeScrollArea(target))) return;
 
         event.preventDefault();
         event.stopPropagation();
-        commit({ ...current, x: current.x - event.deltaX, y: current.y - event.deltaY });
+        const factor = wheelZoomFactor(event.deltaY);
+        const newScale = Math.min(Math.max(current.k * factor, 0.05), 5);
+        const rect = containerRef.current?.getBoundingClientRect();
+        if (!rect) return;
+        const mouseX = event.clientX - rect.left;
+        const mouseY = event.clientY - rect.top;
+        const worldX = (mouseX - current.x) / current.k;
+        const worldY = (mouseY - current.y) / current.k;
+        commit({ x: mouseX - worldX * newScale, y: mouseY - worldY * newScale, k: newScale });
     };
 
     const handlePointerDown = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -231,7 +221,9 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
         if (target?.closest("[data-canvas-overlay],.ant-modal,.ant-modal-wrap,.ant-popover,.ant-dropdown") || (target?.closest("[data-canvas-no-zoom]") && !target.closest("[data-node-id]"))) return;
         if (target?.closest("[data-connection-create-menu]")) return;
         const isBackgroundClick = !target?.closest("[data-node-id],[data-connection-id]");
-        const shouldPan = event.button === 1 || (event.button === 0 && (spaceRef.current || typingSpaceRef.current || (tool === "pan" && isBackgroundClick)));
+        const wantsMarquee = event.button === 0 && isBackgroundClick && (event.ctrlKey || event.metaKey) && !event.altKey && !spaceRef.current && !typingSpaceRef.current;
+        const wantsSelectionDrag = event.button === 0 && isBackgroundClick && !wantsMarquee && !spaceRef.current && !typingSpaceRef.current && !event.shiftKey && !event.ctrlKey && !event.metaKey && Boolean(canStartSelectionDrag?.(event));
+        const shouldPan = event.button === 1 || (event.button === 0 && (spaceRef.current || typingSpaceRef.current || (tool === "pan" && isBackgroundClick && !wantsMarquee && !wantsSelectionDrag)));
         if (!shouldPan && (target?.closest("textarea,[contenteditable]:not([contenteditable='false'])") || (input instanceof HTMLInputElement && !["button", "submit", "reset", "checkbox", "radio", "range", "color", "file", "image", "hidden"].includes(input.type)))) return;
         if ((shouldPan || (event.button === 0 && isBackgroundClick)) && document.activeElement instanceof HTMLElement) document.activeElement.blur();
 
@@ -342,7 +334,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
     // 切断连线用的角色图标：浅色主题用黑色线稿，深色主题用白色线稿，红点（热点）两版一致。
     // Ctrl+Alt 剪切光标：绿色兔子线稿，热点取左上角红点中心（96px 图上的 21,30）。
     const cutCursor = `url("${import.meta.env?.BASE_URL ?? "/"}cut-cursor.png") 21 30, auto`;
-    const cursor = cutReady ? cutCursor : isPanning ? "grabbing" : activeTool === "pan" ? "grab" : undefined;
+    const cursor = cutReady ? cutCursor : isPanning ? "grabbing" : activeTool === "pan" && marqueeReady ? "crosshair" : activeTool === "pan" ? "grab" : undefined;
 
     return (
         <div
@@ -355,6 +347,8 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
                 // 浏览器可能漏发松键事件，移动指针时按当前修饰键状态校准光标。
                 const ready = event.ctrlKey && event.altKey;
                 if (ready !== cutReady) setCutReady(ready);
+                const marquee = (event.ctrlKey || event.metaKey) && !event.altKey && !spaceRef.current;
+                if (marquee !== marqueeReady) setMarqueeReady(marquee);
             }}
             onMouseDownCapture={(event) => { if (panState.current.isPanning || cuttingRef.current) { event.preventDefault(); event.stopPropagation(); } }}
             onClickCapture={(event) => { if (suppressClickRef.current) { event.preventDefault(); event.stopPropagation(); suppressClickRef.current = false; } }}

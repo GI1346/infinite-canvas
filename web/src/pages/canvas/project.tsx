@@ -403,7 +403,7 @@ function InfiniteCanvasPage() {
     const [chatSessions, setChatSessions] = useState<CanvasAssistantSession[]>([]);
     const [activeChatId, setActiveChatId] = useState<string | null>(null);
     const [viewport, setViewport] = useState<ViewportTransform>({ x: 0, y: 0, k: 1 });
-    const [canvasTool, setCanvasTool] = useState<"select" | "pan">("select");
+    const [canvasTool, setCanvasTool] = useState<"select" | "pan">("pan");
     const [size, setSize] = useState({ width: 1200, height: 720 });
     const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(new Set());
     const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
@@ -1447,6 +1447,7 @@ function InfiniteCanvasPage() {
         setSelectedNodeIds(new Set());
         setSelectedConnectionId(null);
         setContextMenu(null);
+        setNodeCreatePosition(null);
         setSelectionBox(null);
         setToolbarNodeId(null);
         setDialogNodeId(null);
@@ -1811,6 +1812,18 @@ function InfiniteCanvasPage() {
         setIsNodeDragging(true);
     }, []);
 
+    const isPointInMultiSelectionBounds = useCallback(
+        (clientX: number, clientY: number) => {
+            const selected = selectedNodeIdsRef.current;
+            if (selected.size <= 1) return false;
+            const world = screenToCanvas(clientX, clientY);
+            const bounds = nodeBounds(nodesRef.current.filter(({ id }) => selected.has(id)));
+            const pad = SELECTION_PAD / viewportRef.current.k;
+            return world.x >= bounds.left - pad && world.x <= bounds.right + pad && world.y >= bounds.top - pad && world.y <= bounds.bottom + pad;
+        },
+        [screenToCanvas],
+    );
+
     const handleCanvasMouseDown = useCallback(
         (event: ReactPointerEvent<HTMLDivElement>) => {
             setContextMenu(null);
@@ -1822,16 +1835,12 @@ function InfiniteCanvasPage() {
 
             const world = screenToCanvas(event.clientX, event.clientY);
             const selected = selectedNodeIdsRef.current;
-            if (selected.size > 1 && !event.shiftKey && !event.ctrlKey && !event.metaKey) {
-                const bounds = nodeBounds(nodesRef.current.filter(({ id }) => selected.has(id)));
-                const pad = SELECTION_PAD / viewportRef.current.k;
-                if (world.x >= bounds.left - pad && world.x <= bounds.right + pad && world.y >= bounds.top - pad && world.y <= bounds.bottom + pad) {
-                    setSelectedConnectionId(null);
-                    startSelectionDrag(event.clientX, event.clientY, selected, null, event.altKey);
-                    return;
-                }
+            if (selected.size > 1 && !event.shiftKey && !event.ctrlKey && !event.metaKey && isPointInMultiSelectionBounds(event.clientX, event.clientY)) {
+                setSelectedConnectionId(null);
+                startSelectionDrag(event.clientX, event.clientY, selected, null, event.altKey);
+                return;
             }
-            const additive = event.shiftKey || event.ctrlKey || event.metaKey;
+            const additive = canvasTool === "pan" ? event.shiftKey : event.shiftKey || event.ctrlKey || event.metaKey;
             const nextSelectionBox = {
                 startWorldX: world.x,
                 startWorldY: world.y,
@@ -1848,7 +1857,7 @@ function InfiniteCanvasPage() {
 
             setSelectedConnectionId(null);
         },
-        [cancelPendingConnectionCreate, screenToCanvas, startSelectionDrag],
+        [cancelPendingConnectionCreate, canvasTool, isPointInMultiSelectionBounds, screenToCanvas, startSelectionDrag],
     );
 
     // Selection-only logic shared by the bubbling drag entry point and outer capture handler.
@@ -5579,6 +5588,7 @@ function InfiniteCanvasPage() {
                         setViewport(next);
                         setContextMenu(null);
                     }}
+                    canStartSelectionDrag={(event) => !referencePickerNodeId && !pendingConnectionCreateRef.current && isPointInMultiSelectionBounds(event.clientX, event.clientY)}
                     onCanvasMouseDown={(event) => {
                         if (!referencePickerNodeId) handleCanvasMouseDown(event);
                     }}
