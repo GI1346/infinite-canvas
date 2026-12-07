@@ -1,7 +1,7 @@
 import type { CSSProperties, MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
 import { useEffect, useRef, useState } from "react";
 import { Button, ColorPicker, Switch } from "antd";
-import { Eraser, Hand, History, Images, Info, Library, Moon, MousePointer2, Palette, Puzzle, Sun, Trash2, Upload } from "lucide-react";
+import { Eraser, History, Images, Info, Library, Moon, Palette, Puzzle, Sun, Trash2, Upload } from "lucide-react";
 
 import { canvasGlass, canvasThemes, type CanvasColorTheme, type CanvasTheme } from "@/lib/canvas-theme";
 import { getNodePluginId, listNodeDefinitions, useNodeRegistryVersion } from "@/lib/canvas/node-registry";
@@ -13,17 +13,14 @@ import { useTranslation } from "react-i18next";
 
 export function CanvasToolbar({
     selectedCount,
-    canvasTool,
     showImageInfo,
     onAddExtensionNode,
     onUpload,
     onDelete,
     onClear,
-    onCanvasToolChange,
     onShowImageInfoChange,
 }: {
     selectedCount: number;
-    canvasTool: "select" | "pan";
     canUndo: boolean;
     canRedo: boolean;
     showImageInfo: boolean;
@@ -39,7 +36,6 @@ export function CanvasToolbar({
     onUpload: () => void;
     onDelete: () => void;
     onClear: () => void;
-    onCanvasToolChange: (tool: "select" | "pan") => void;
     onShowImageInfoChange: (show: boolean) => void;
     onFocusSelected: () => void;
 }) {
@@ -87,13 +83,6 @@ export function CanvasToolbar({
         <div ref={rootRef} className="pointer-events-none absolute left-4 top-1/2 z-[60] -translate-y-1/2" data-canvas-overlay data-canvas-no-zoom data-canvas-left-toolbar>
             {tip ? <DockTip label={tip} x={tipX} theme={theme} /> : null}
             <div ref={wrapRef} className="bf-canvas-glass thin-scrollbar pointer-events-auto flex max-h-[calc(100dvh-240px)] w-[54px] flex-col items-center gap-2 overflow-y-auto rounded-2xl px-1.5 py-2 backdrop-blur [&>*]:shrink-0" style={dockStyle}>
-                {/* 指针交互组 */}
-                <div className="flex w-full flex-col items-center gap-1 rounded-xl bg-black/[0.04] p-1 dark:bg-white/[0.05]">
-                    <ToolbarButton id={`tool-${canvasTool}`} label={t(`canvas.toolbar.${canvasTool}`)} active hovered={hovered} activeStyle={activeStyle} hoverStyle={hoverStyle} wrapRef={wrapRef} onTipX={setTipX} onHover={setHovered} onClick={() => onCanvasToolChange(canvasTool === "select" ? "pan" : "select")}>
-                        {canvasTool === "select" ? <MousePointer2 className="size-4.5" /> : <Hand className="size-4.5" />}
-                    </ToolbarButton>
-                </div>
-
                 {/* 创建与画布外观组 */}
                 <div className="flex w-full flex-col items-center gap-1 rounded-xl bg-black/[0.04] p-1 dark:bg-white/[0.05]">
                     {extensionDefs.length ? (
@@ -310,8 +299,6 @@ function toolLabel(id: string, t: (key: string) => string) {
     if (id === "tool-history") return "生成历史";
     if (id === "tool-resources") return "资源管理器";
     if (id === "tool-gallery") return "图片库";
-    if (id === "tool-select") return t("canvas.toolbar.select");
-    if (id === "tool-pan") return t("canvas.toolbar.pan");
     if (id === "tool-undo") return t("canvas.undo");
     if (id === "tool-redo") return t("canvas.redo");
     if (id === "tool-focus") return t("canvas.toolbar.focus");

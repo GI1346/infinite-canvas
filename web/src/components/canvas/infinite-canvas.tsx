@@ -10,7 +10,7 @@ import type { ViewportTransform } from "@/types/canvas";
 type InfiniteCanvasProps = {
     containerRef: React.RefObject<HTMLDivElement | null>;
     viewport: ViewportTransform;
-    tool: "select" | "pan";
+    tool?: "select" | "pan";
     onViewportChange: (viewport: ViewportTransform) => void;
     onCanvasMouseDown?: (event: React.PointerEvent<HTMLDivElement>) => void;
     canStartSelectionDrag?: (event: React.PointerEvent<HTMLDivElement>) => boolean;
@@ -23,7 +23,7 @@ type InfiniteCanvasProps = {
     children: React.ReactNode;
 };
 
-export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange, onCanvasMouseDown, canStartSelectionDrag, onCanvasDeselect, onCanvasContextMenu, onConnectionCutStart, isCuttingConnections = false, onDrop, overlay, children }: InfiniteCanvasProps) {
+export function InfiniteCanvas({ containerRef, viewport, tool = "pan", onViewportChange, onCanvasMouseDown, canStartSelectionDrag, onCanvasDeselect, onCanvasContextMenu, onConnectionCutStart, isCuttingConnections = false, onDrop, overlay, children }: InfiniteCanvasProps) {
     const colorTheme = useThemeStore((state) => state.theme);
     const theme = canvasThemes[colorTheme];
     const background = useThemeStore((state) => state.canvasBackgrounds[colorTheme]) || theme.canvas.background;
@@ -334,7 +334,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool, onViewportChange,
     // 切断连线用的角色图标：浅色主题用黑色线稿，深色主题用白色线稿，红点（热点）两版一致。
     // Ctrl+Alt 剪切光标：绿色兔子线稿，热点取左上角红点中心（96px 图上的 21,30）。
     const cutCursor = `url("${import.meta.env?.BASE_URL ?? "/"}cut-cursor.png") 21 30, auto`;
-    const cursor = cutReady ? cutCursor : isPanning ? "grabbing" : activeTool === "pan" && marqueeReady ? "crosshair" : activeTool === "pan" ? "grab" : undefined;
+    const cursor = cutReady ? cutCursor : isPanning ? "grabbing" : activeTool === "pan" && marqueeReady ? "crosshair" : isSpacePressed ? "grab" : undefined;
 
     return (
         <div

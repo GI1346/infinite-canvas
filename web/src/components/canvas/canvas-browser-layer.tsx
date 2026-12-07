@@ -65,7 +65,7 @@ function hasCoveringOverlayOnPage(): boolean {
         }
     }
     const poppers = document.querySelectorAll<HTMLElement>(
-        ".ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), [data-radix-popper-content-wrapper], [data-node-create-goo-menu], [data-config-mention-menu], [data-canvas-resource-mention-menu]",
+        ".ant-popover:not(.ant-popover-hidden), .ant-dropdown:not(.ant-dropdown-hidden), [data-radix-popper-content-wrapper], [data-node-create-menu], [data-config-mention-menu], [data-canvas-resource-mention-menu]",
     );
     for (const el of poppers) {
         const style = getComputedStyle(el);

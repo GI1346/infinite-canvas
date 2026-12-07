@@ -102,18 +102,20 @@ async function main() {
     });
 
     try {
-        // 1. Default pan mode: left-drag background pans canvas without starting marquee.
+        // 1. Default pan mode: resting cursor is default (doesn't leak grab onto nodes/inputs); left-drag pans with grabbing cursor.
         {
             const start = { ...viewport };
-            assert.equal(container.style.cursor, "grab");
+            assert.equal(container.style.cursor, "");
             await fire(container, pointer("pointerdown", { clientX: 200, clientY: 160 }));
+            assert.equal(container.style.cursor, "grabbing");
             await fire(window, pointer("pointermove", { clientX: 280, clientY: 210 }));
             await fire(window, pointer("pointerup", { buttons: 0, clientX: 280, clientY: 210 }));
+            assert.equal(container.style.cursor, "");
             assert.equal(viewport.x, start.x + 80);
             assert.equal(viewport.y, start.y + 50);
             assert.equal(marqueeEvents.length, 0);
             assert.equal(deselectCount, 0);
-            console.log("PASS 1: plain left-drag on blank canvas pans smoothly in default pan mode");
+            console.log("PASS 1: plain left-drag on blank canvas pans smoothly with grabbing cursor and no idle grab leak");
         }
 
         // 2. Plain left-click on blank canvas (without drag) triggers deselect.
@@ -135,7 +137,7 @@ async function main() {
             await fire(window, pointer("pointermove", { ctrlKey: true, clientX: 340, clientY: 300 }));
             await fire(window, pointer("pointerup", { buttons: 0, ctrlKey: true, clientX: 340, clientY: 300 }));
             await fire(window, new KeyboardEvent("keyup", { key: "Control", ctrlKey: false, bubbles: true }));
-            assert.equal(container.style.cursor, "grab");
+            assert.equal(container.style.cursor, "");
             assert.deepEqual(viewport, start);
             assert.equal(marqueeEvents.length, 1);
             assert.equal(marqueeEvents[0].ctrlKey, true);
@@ -267,16 +269,18 @@ async function main() {
             console.log("PASS 9: Scheme A toolbar toggle to select mode works cleanly with middle-click pan");
         }
 
-        // 10. Verify project.tsx Scheme A wiring invariants.
+        // 10. Verify project.tsx & canvas-toolbar.tsx Scheme B wiring invariants (fixed pan + Ctrl+Left marquee, no toolbar toggle).
         {
             const projectSrc = fs.readFileSync("src/pages/canvas/project.tsx", "utf8");
-            assert.ok(projectSrc.includes('useState<"select" | "pan">("pan")'), "project.tsx should default canvasTool to pan");
+            const toolbarSrc = fs.readFileSync("src/components/canvas/canvas-toolbar.tsx", "utf8");
+            assert.ok(!projectSrc.includes("canvasTool"), "project.tsx must not maintain a select/pan toggle state");
+            assert.ok(!toolbarSrc.includes("tool-select") && !toolbarSrc.includes("tool-pan"), "canvas-toolbar.tsx must not render select/pan toggle");
             assert.ok(
-                projectSrc.includes('const additive = canvasTool === "pan" ? event.shiftKey : event.shiftKey || event.ctrlKey || event.metaKey;'),
-                "Ctrl+Left marquee in pan mode must start a fresh selection unless Shift is held",
+                projectSrc.includes("const additive = event.shiftKey;"),
+                "Ctrl+Left marquee must start a fresh selection unless Shift is held",
             );
             assert.ok(projectSrc.includes("canStartSelectionDrag="), "InfiniteCanvas must receive canStartSelectionDrag");
-            console.log("PASS 10: project.tsx defaults to pan, handles non-additive Ctrl+Left marquee, and wires selection drag");
+            console.log("PASS 10: Scheme B locks pan + Ctrl+Left marquee and removes toolbar select/pan toggle");
         }
     } finally {
         await act(async () => root.unmount());

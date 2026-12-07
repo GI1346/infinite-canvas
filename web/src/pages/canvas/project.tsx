@@ -403,7 +403,6 @@ function InfiniteCanvasPage() {
     const [chatSessions, setChatSessions] = useState<CanvasAssistantSession[]>([]);
     const [activeChatId, setActiveChatId] = useState<string | null>(null);
     const [viewport, setViewport] = useState<ViewportTransform>({ x: 0, y: 0, k: 1 });
-    const [canvasTool, setCanvasTool] = useState<"select" | "pan">("pan");
     const [size, setSize] = useState({ width: 1200, height: 720 });
     const [selectedNodeIds, setSelectedNodeIds] = useState<Set<string>>(new Set());
     const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(null);
@@ -1840,7 +1839,7 @@ function InfiniteCanvasPage() {
                 startSelectionDrag(event.clientX, event.clientY, selected, null, event.altKey);
                 return;
             }
-            const additive = canvasTool === "pan" ? event.shiftKey : event.shiftKey || event.ctrlKey || event.metaKey;
+            const additive = event.shiftKey;
             const nextSelectionBox = {
                 startWorldX: world.x,
                 startWorldY: world.y,
@@ -1857,7 +1856,7 @@ function InfiniteCanvasPage() {
 
             setSelectedConnectionId(null);
         },
-        [cancelPendingConnectionCreate, canvasTool, isPointInMultiSelectionBounds, screenToCanvas, startSelectionDrag],
+        [cancelPendingConnectionCreate, isPointInMultiSelectionBounds, screenToCanvas, startSelectionDrag],
     );
 
     // Selection-only logic shared by the bubbling drag entry point and outer capture handler.
@@ -5573,7 +5572,6 @@ function InfiniteCanvasPage() {
                         onSelectNodeIds={selectQuickDockNodes} onOpenHarnessFromDock={handleOpenHarnessFromDock} onSubmitGenerate={handleQuickDockGenerate} onFocusNodes={handleFocusQuickDockNodes} />}
                     containerRef={containerRef}
                     viewport={viewport}
-                    tool={canvasTool}
                     onConnectionCutStart={(event) => {
                         if (referencePickerNodeId || connectingParams) return false;
                         if (focusAnimRef.current) cancelAnimationFrame(focusAnimRef.current);
@@ -5831,7 +5829,6 @@ function InfiniteCanvasPage() {
 
                 <CanvasToolbar
                     selectedCount={selectedNodeIds.size}
-                    canvasTool={canvasTool}
                     onFocusSelected={focusSelectedNode}
                     canUndo={historyState.canUndo}
                     canRedo={historyState.canRedo}
@@ -5848,7 +5845,6 @@ function InfiniteCanvasPage() {
                     onUpload={() => handleUploadRequest()}
                     onDelete={() => deleteNodes(new Set(selectedNodeIds))}
                     onClear={() => setClearConfirmOpen(true)}
-                    onCanvasToolChange={setCanvasTool}
                     onShowImageInfoChange={setShowImageInfo}
                 />
 
