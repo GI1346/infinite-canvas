@@ -9,7 +9,8 @@ import { useTranslation } from "react-i18next";
 import { VersionReleaseModal } from "@/components/layout/version-release-modal";
 import { AnimatedThemeToggler } from "@/components/ui/animated-theme-toggler";
 import { useConfigStore } from "@/stores/use-config-store";
-import { useWebChannelStore, getActiveAccount } from "@/stores/use-web-channel-store";
+import { useCanvasAssistantStore } from "@/stores/use-canvas-assistant-store";
+import { useChannelCanvasStore } from "@/stores/use-channel-canvas-store";
 import { useCanvasNavigationStore } from "@/stores/use-canvas-navigation-store";
 import { useGenerationRunnerStore, type RunningGenerationTask } from "@/stores/canvas/use-generation-runner-store";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
@@ -75,15 +76,15 @@ export function CanvasTopBar({
     const colorTheme = useThemeStore((state) => state.theme);
     const setTheme = useThemeStore((state) => state.setTheme);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-    const browserOpen = useWebChannelStore((state) => state.browserOpen);
-    const openBrowser = useWebChannelStore((state) => state.openBrowser);
-    const closeBrowser = useWebChannelStore((state) => state.closeBrowser);
-    const webSites = useWebChannelStore((state) => state.sites);
-    const webTabs = useWebChannelStore((state) => state.tabs);
-    const loggedInWebCount = useMemo(
-        () => Object.values(webSites).filter((s) => s.enabled && getActiveAccount(s)?.status === "logged-in").length,
-        [webSites],
+    const channelDockOpen = useChannelCanvasStore((state) => state.dockOpen);
+    const toggleChannelDock = useChannelCanvasStore((state) => state.toggleDock);
+    const setChannelDockOpen = useChannelCanvasStore((state) => state.setDockOpen);
+    const channelProfiles = useChannelCanvasStore((state) => state.profiles);
+    const loggedInChannelCount = useMemo(
+        () => channelProfiles.filter((p) => p.health === "logged_in").length,
+        [channelProfiles],
     );
+    const harnessOpen = useCanvasAssistantStore((state) => state.open);
     const allTasks = useGenerationRunnerStore((state) => state.tasks);
     const abortTask = useGenerationRunnerStore((state) => state.abortTask);
     const { t } = useTranslation();
@@ -272,35 +273,37 @@ export function CanvasTopBar({
                     )}
                 </div>
 
-                {/* 右上角悬浮岛：画布内置浏览器 + 实心翡翠绿 Harness + 主题 + 更多收纳 */}
+                {/* 右上角悬浮岛：网页渠道（与 Harness 互斥） + 实心翡翠绿 Harness + 主题 + 更多收纳 */}
                 <div className="bf-canvas-glass pointer-events-auto flex h-11 items-center gap-1.5 justify-self-end rounded-2xl px-2" style={{ ...canvasGlass(theme), color: theme.node.text }}>
                     <button
                         type="button"
-                        aria-label="画布内置浏览器"
+                        aria-label="网页渠道"
                         title={
-                            browserOpen
-                                ? "收起内置浏览器（已打开标签页在后台保活）"
-                                : `打开画布内置浏览器${loggedInWebCount > 0 ? `（${loggedInWebCount} 站已登录` : ""}${webTabs.length > 0 ? `${loggedInWebCount > 0 ? "，" : "（"}${webTabs.length} 个标签后台保活` : ""}${loggedInWebCount > 0 || webTabs.length > 0 ? "）" : ""}`
+                            channelDockOpen
+                                ? "收起右侧网页渠道侧栏（持久会话后台保活）"
+                                : "打开右侧网页渠道侧栏（Gemini / Google Flow / 豆包 / LibTV）"
                         }
-                        onClick={() => (browserOpen ? closeBrowser() : openBrowser())}
+                        onClick={toggleChannelDock}
                         className={barChipClass}
                         style={
-                            browserOpen
+                            channelDockOpen
                                 ? { background: theme.accent.soft, color: theme.accent.base }
                                 : { background: colorTheme === "dark" ? "rgba(255,255,255,0.06)" : "rgba(0,0,0,0.045)", color: theme.node.text }
                         }
                     >
                         <Globe className="size-4" />
-                        <span className="text-[13px]">浏览器</span>
-                        {(loggedInWebCount > 0 || webTabs.length > 0) && (
+                        <span className="text-[13px]">网页渠道</span>
+                        {loggedInChannelCount > 0 && (
                             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/18 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
                                 <span className="size-1.5 rounded-full bg-current" />
-                                {loggedInWebCount || webTabs.length}
+                                {loggedInChannelCount}
                             </span>
                         )}
                     </button>
                     <BarAction variant="solid" icon={<img src="/icons/deepseek.svg" alt="" className="size-4" />} label="Harness" disabled={harnessOpening} onClick={async () => {
                         if (harnessOpening) return;
+                        // 与网页渠道互斥：打开 Harness 前立刻关闭右侧网页渠道并隐藏 WebView2
+                        setChannelDockOpen(false);
                         setHarnessOpening(true);
                         try { await openDeepSeekHarness(); }
                         catch (error) { recordDiagnostic("DeepSeek Harness 启动", error); message.error(error instanceof Error ? error.message : "DeepSeek Harness 启动失败"); }
@@ -311,7 +314,7 @@ export function CanvasTopBar({
                             {colorTheme === "dark" ? <Sun className="size-4" /> : <Moon className="size-4" />}
                             <span className="text-[13px]">主题</span>
                         </AnimatedThemeToggler>
-                        <CanvasThemePullCord theme={colorTheme} onThemeChange={setTheme} />
+                        {!harnessOpen && !channelDockOpen && <CanvasThemePullCord theme={colorTheme} onThemeChange={setTheme} />}
                     </div>
                     <div className="mx-0.5 h-4 w-px shrink-0 bg-black/10 dark:bg-white/15" />
                     <Popover

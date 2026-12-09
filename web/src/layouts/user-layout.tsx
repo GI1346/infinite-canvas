@@ -65,7 +65,6 @@ export default function UserLayout({ children }: { children: ReactNode }) {
                 <div className="min-h-0 flex-1 overflow-hidden">{children}</div>
             </div>
             <CanvasAssistantDock />
-            <CanvasBrowserLayer />
         </div>
     );
 }

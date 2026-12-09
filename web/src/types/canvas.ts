@@ -1,4 +1,5 @@
 import type { CharacterRecipe } from "@/services/api/pose-gallery";
+import type { RabbitChannelRoundtripMeta } from "./channel-canvas";
 
 export const CHARACTER_RECIPE_NODE_TYPE = "character-recipe";
 export const DIRECTOR_NODE_TYPE = "blinkflow:director";
@@ -410,6 +411,8 @@ export type CanvasNodeMetadata = {
     groupId?: string;
     groupColor?: string;
     interactive?: boolean; // Plugin node interaction/move state; see CanvasNodeDefinition.interactionToggle.
+    /** 跨画布（渠道画布 ⇄ 兔子画布）往返时保留的原始渠道元信息 */
+    __channelMeta?: RabbitChannelRoundtripMeta;
 };
 
 export type CanvasNodeData = {

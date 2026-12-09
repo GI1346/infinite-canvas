@@ -1,6 +1,6 @@
 import { useAddImagesToHarness } from "@/services/api/deepseek-harness";
 import { useLayoutEffect, useRef, useState, type MouseEventHandler, type PointerEvent, type ReactNode, type Ref } from "react";
-import { BookmarkPlus, Columns3, Download, Grid2X2, Group, PackagePlus, Plus, Rows3, Ungroup, Workflow } from "lucide-react";
+import { BookmarkPlus, Columns3, Download, Globe, Grid2X2, Group, PackagePlus, Plus, Rows3, Ungroup, Workflow } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
 import { CanvasMorphToolbarOverlay } from "./canvas-morph-toolbar";
@@ -15,13 +15,13 @@ const TOOLBAR_EDGE_PAD = 16;
 const TOOLBAR_GAP = 12;
 
 export function CanvasSelectionToolbar({
-    nodes, viewport, viewportSize, showToolbar, boundsRef, wireSources, onStartBatchWire, canGroup, canUngroup, onGroup, onUngroup, onArrange, onSaveAssets, onSaveToResources, onDownload, downloading = false,
+    nodes, viewport, viewportSize, showToolbar, boundsRef, wireSources, onStartBatchWire, canGroup, canUngroup, onGroup, onUngroup, onArrange, onSaveAssets, onSaveToResources, onDownload, onUploadToChannelWeb, downloading = false,
 }: {
     nodes: CanvasNodeData[]; viewport: ViewportTransform; viewportSize?: { width: number; height: number }; showToolbar: boolean;
     boundsRef?: Ref<HTMLDivElement>; wireSources?: number; onStartBatchWire?: (event: PointerEvent<HTMLButtonElement>) => void;
     canGroup: boolean; canUngroup: boolean; onGroup: () => void; onUngroup: () => void;
     onArrange: (mode: SelectionLayout) => void; onSaveAssets: () => void; onSaveToResources: () => void;
-    onDownload?: () => void; downloading?: boolean;
+    onDownload?: () => void; onUploadToChannelWeb?: (nodeIds: string[]) => void; downloading?: boolean;
 }) {
     const { t } = useTranslation();
     const addToHarness = useAddImagesToHarness();
@@ -79,6 +79,14 @@ export function CanvasSelectionToolbar({
             </div>
             <span className="relative z-10 mx-0.5 h-4 shrink-0 border-l" style={{ borderColor: theme.glass.insetBorder }} />
             <SelectionAction title="添加到 Harness" icon={<img src="/icons/deepseek.svg" alt="" className="size-3.5" />} onClick={() => addToHarness(nodes.map(node => node.id))} />
+            {onUploadToChannelWeb && nodes.some(node => node.type === CanvasNodeType.Image && Boolean(node.metadata?.content || node.metadata?.storageKey)) && (
+                <SelectionAction
+                    title="仅上传所选图片到右侧网页渠道（不填字、不自动发送）"
+                    label="发到右侧网页"
+                    icon={<Globe className="size-3.5" />}
+                    onClick={() => onUploadToChannelWeb(nodes.filter(n => n.type === CanvasNodeType.Image).map(n => n.id))}
+                />
+            )}
             {onDownload && nodes.some(node => node.type === "image" || node.type === "group") && <SelectionAction title={downloading ? "打包中…" : "导出图片"} icon={<Download className="size-3.5" />} onClick={onDownload} disabled={downloading} />}
             {canGroup && <SelectionAction title={t("canvas.nodeToolbar.groupTitle")} label={t("canvas.nodeToolbar.group")} icon={<Group className="size-3.5" />} onClick={onGroup} />}
             {canUngroup && <SelectionAction title={t("canvas.nodeToolbar.ungroupTitle")} label={t("canvas.nodeToolbar.ungroup")} icon={<Ungroup className="size-3.5" />} onClick={onUngroup} />}

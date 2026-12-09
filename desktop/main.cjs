@@ -1,4 +1,6 @@
 const { app, BrowserWindow, dialog, shell, ipcMain, session, net, clipboard, nativeImage, nativeTheme } = require('electron');
+// 同步在 Electron 兜底内核禁用 QUIC，防止本地代理不转发 UDP 导致海外图片/视频 CDN 挂起
+app.commandLine.appendSwitch('disable-quic');
 const http = require('node:http');
 const { pipeline } = require('node:stream/promises');
 const { createNetworkProxy, createSmartElectronFetch } = require('./network.cjs');
@@ -554,5 +556,28 @@ else {
   app.on('window-all-closed', () => app.quit());
   // 关机 / 注销时不再拦着问，系统会话结束就让它结束。
   app.on('query-session-end', () => { allowClose = true; });
-  app.on('before-quit', () => { quitting = true; webBrowser?.destroyAll(); harness?.stop(); harnessBridge?.server.close(); server?.close(); });
+  let flushedOnQuit = false;
+  app.on('before-quit', (event) => {
+    quitting = true;
+    if (!flushedOnQuit && webBrowser && typeof webBrowser.flushProfiles === 'function') {
+      event.preventDefault();
+      flushedOnQuit = true;
+      Promise.resolve(webBrowser.flushProfiles())
+        .catch(() => {})
+        .finally(() => {
+          try { session.defaultSession.flushStorageData(); } catch {}
+          webBrowser?.destroyAll();
+          harness?.stop();
+          harnessBridge?.server.close();
+          server?.close();
+          app.quit();
+        });
+      return;
+    }
+    try { session.defaultSession.flushStorageData(); } catch {}
+    webBrowser?.destroyAll();
+    harness?.stop();
+    harnessBridge?.server.close();
+    server?.close();
+  });
 }

@@ -21,6 +21,11 @@ import { getDataUrlByteSize, readImageMeta } from "@/lib/image-utils";
 import { finishImageGenerationTiming, startImageGenerationTiming } from "@/lib/generation-timer";
 import { imageReferenceLabel } from "@/lib/image-reference-prompt";
 import { canWriteClipboardImage, hasNativeClipboard, normalizeClipboardText, peekNativeClipboard, readCanvasClipboard, readClipboardImages, writeClipboard, writeClipboardText } from "@/lib/clipboard";
+import { ChannelWebviewDock } from "@/components/canvas/channel-webview-dock";
+import { CHANNEL_SITES } from "@/lib/channel-canvas/model-catalog";
+import { buildRabbitNodesFromChannelBatch, collectUploadImagesFromRabbitNodes, type ChannelBatchAnchor, type StoredChannelReturnImage } from "@/lib/channel-canvas/rabbit-bridge";
+import { getDesktopChannelBridge, useChannelCanvasStore } from "@/stores/use-channel-canvas-store";
+import type { ChannelAssetItem, ChannelSiteId } from "@/types/channel-canvas";
 import { canvasGlass, canvasThemes, type CanvasBackgroundMode } from "@/lib/canvas-theme";
 import { useAssetStore } from "@/stores/use-asset-store";
 import { useThemeStore } from "@/stores/use-theme-store";
@@ -475,6 +480,7 @@ function InfiniteCanvasPage() {
         try { return localStorage.getItem(quickDockOpenKey) === "true"; } catch { return false; }
     });
     const openedHarnessFromDockRef = useRef(false);
+    const channelBatchAnchorRef = useRef<ChannelBatchAnchor | null>(null);
     useEffect(() => { try { localStorage.setItem(quickDockOpenKey, String(quickDockOpen)); } catch { /* Session only. */ } }, [quickDockOpen]);
     useEffect(() => {
         const stopHarness = useHarnessSidebarStore.subscribe((state) => { if (state.openSource === "other") openedHarnessFromDockRef.current = false; });
@@ -1639,6 +1645,125 @@ function InfiniteCanvasPage() {
         setDialogNodeId(pastedNodes[0]?.type === CanvasNodeType.Group ? null : pastedNodes[0]?.id || null);
         return true;
     }, [getCanvasCenter]);
+
+    // 画布选中图片 -> 仅上传图片到右侧网页渠道（绝不自动填文字、绝不自动点发送）
+    const handleUploadNodesToChannelWeb = useCallback(async (nodeIds: string[]) => {
+        const store = useChannelCanvasStore.getState();
+        const wasOpen = store.dockOpen;
+        if (!wasOpen) {
+            store.setDockOpen(true);
+        }
+        const images = await collectUploadImagesFromRabbitNodes(nodeIds, nodesRef.current, getImageBlob);
+        if (!images.length) {
+            message.warning("所选节点中没有可上传的图片");
+            return;
+        }
+        const bridge = getDesktopChannelBridge();
+        const site = useChannelCanvasStore.getState().activeSite;
+        const siteLabel = CHANNEL_SITES[site]?.label ?? site;
+        if (!bridge) {
+            message.info(`当前为网页预览模式，请在桌面端打开后直接上传图片到右侧 ${siteLabel}`);
+            return;
+        }
+        const profile = useChannelCanvasStore.getState().getActiveProfileForSite(site);
+        if (!wasOpen) {
+            await new Promise((resolve) => setTimeout(resolve, 450));
+        }
+        let res = await bridge.uploadImages({ site, profileId: profile.profileId, images });
+        if (!res.uploaded && !wasOpen) {
+            await new Promise((resolve) => setTimeout(resolve, 900));
+            res = await bridge.uploadImages({ site, profileId: profile.profileId, images });
+        }
+        if (res.uploaded) {
+            message.success(`已上传 ${res.count} 张图片到右侧 ${siteLabel}`);
+        } else if (res.copiedToClipboard) {
+            message.info(`右侧 ${siteLabel} 暂未检测到上传入口，已将图片写入剪贴板，请直接 Ctrl+V 粘贴`);
+        } else {
+            message.warning(`未能上传图片到右侧 ${siteLabel}，请确认网页已加载完成`);
+        }
+    }, [message]);
+
+    // 右侧网页下载 -> 0 延迟秒出画布（8 秒同批 batchId 复用锚点按 2×2 顺位落位并自动连线）+ 单步 Undo
+    const handleChannelBatchAssets = useCallback(async (payload: {
+        site: ChannelSiteId;
+        items: ChannelAssetItem[];
+        source: string;
+        batchId?: string;
+        batchIndex?: number;
+    }) => {
+        const stored: StoredChannelReturnImage[] = [];
+        for (const item of payload.items) {
+            const rawUrl = item.url || "";
+            if (!rawUrl) continue;
+            const mime = String(item.mimeType || "").toLowerCase();
+            if (mime.startsWith("video/") || mime.startsWith("audio/")) {
+                stored.push({
+                    url: rawUrl,
+                    mimeType: item.mimeType || "video/mp4",
+                    fileName: item.fileName,
+                });
+                continue;
+            }
+            try {
+                const uploaded = await uploadImage(rawUrl);
+                stored.push({
+                    url: uploaded.url,
+                    storageKey: uploaded.storageKey,
+                    width: uploaded.width,
+                    height: uploaded.height,
+                    mimeType: uploaded.mimeType || item.mimeType || "image/png",
+                    fileName: item.fileName,
+                });
+            } catch {
+                stored.push({
+                    url: rawUrl,
+                    mimeType: item.mimeType || "image/png",
+                    fileName: item.fileName,
+                });
+            }
+        }
+        if (!stored.length) return;
+
+        const selectedIds = Array.from(selectedNodeIdsRef.current);
+        const parentNode = selectedIds.length
+            ? nodesRef.current.find((n) => n.id === selectedIds[selectedIds.length - 1]) ?? null
+            : null;
+
+        const {
+            nodes: createdNodes,
+            connections: createdConnections,
+            nextBatchAnchor,
+        } = buildRabbitNodesFromChannelBatch({
+            site: payload.site,
+            images: stored,
+            existingNodes: nodesRef.current,
+            parentNode,
+            viewportCenter: getCanvasCenter(),
+            batchId: payload.batchId,
+            batchIndex: payload.batchIndex,
+            activeBatchAnchor: channelBatchAnchorRef.current,
+        });
+        if (!createdNodes.length) return;
+
+        if (nextBatchAnchor) {
+            channelBatchAnchorRef.current = nextBatchAnchor;
+        }
+        setNodes((prev) => [...prev, ...createdNodes]);
+        if (createdConnections.length) {
+            setConnections((prev) => [...prev, ...createdConnections]);
+        }
+        setSelectedNodeIds(new Set(createdNodes.map((n) => n.id)));
+        setSelectedConnectionId(null);
+        const siteLabel = CHANNEL_SITES[payload.site]?.label ?? payload.site;
+        const slotNum = (payload.batchIndex ?? 0) + 1;
+        message.success(
+            createdNodes.length > 1
+                ? `已从 ${siteLabel} 回传 ${createdNodes.length} 个文件并按 2×2 散开`
+                : slotNum > 1
+                  ? `已从 ${siteLabel} 顺位回传第 ${slotNum} 个文件到 2×2 网格`
+                  : `已从 ${siteLabel} 秒出回传到画布`,
+        );
+    }, [getCanvasCenter, message]);
 
     const resetViewport = useCallback(() => {
         setViewport({ x: size.width / 2, y: size.height / 2, k: 1 });
@@ -5761,6 +5886,7 @@ function InfiniteCanvasPage() {
                     onDownload={downloadNodeImage}
                     onBatchDownload={(node) => void downloadImages([node.id], nodesRef.current, node.title || "分组图片")}
                     onContinueVideo={(node) => void continueVideoFromLastFrame(node)}
+                    onUploadToChannelWeb={(node) => void handleUploadNodesToChannelWeb([node.id])}
                     batchDownloading={batchDownloading}
                     onSaveAsset={(node) => void saveNodeAsset(node)}
                     onPaint={(node) => setPaintNodeId(node.id)}
@@ -5795,6 +5921,7 @@ function InfiniteCanvasPage() {
                         canUngroup={canUngroupSelection}
                         onGroup={groupSelection}
                         onUngroup={ungroupSelection}
+                        onUploadToChannelWeb={(ids) => void handleUploadNodesToChannelWeb(ids)}
                         onArrange={(mode) => setNodes((current) => arrangeSelection(current, selectedNodeIdsRef.current, mode, connectionsRef.current))}
                         onSaveAssets={() => void (async () => {
                             const images = collectDownloadImages(selectedNodeIdsRef.current, nodesRef.current);
@@ -6022,6 +6149,7 @@ function InfiniteCanvasPage() {
 
                 <AssetPickerModal open={assetPickerOpen} onInsert={handleAssetInsert} onClose={() => setAssetPickerOpen(false)} />
             </section>
+            <ChannelWebviewDock onBatchAssetsReceived={handleChannelBatchAssets} />
         </main>
     );
 }

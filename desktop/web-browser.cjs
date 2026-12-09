@@ -1,8 +1,29 @@
-const { BrowserWindow, WebContentsView, ipcMain, session } = require('electron');
+const { app, BrowserWindow, WebContentsView, clipboard, ipcMain, nativeImage, session } = require('electron');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
 const { createWebView2BrowserManager } = require('./webview2-bridge.cjs');
+const { buildElectronChannelProxyConfig, getChannelSiteProxyPolicy } = require('./network.cjs');
+const {
+  CHANNEL_SITE_URLS,
+  CHANNEL_SITE_DOMAINS,
+  CHANNEL_AUTH_COOKIE_HINTS,
+  normalizeChannelSite,
+  sanitizeSegment,
+  getChannelProfilesRoot,
+  getChannelProfileDir,
+  getChannelModelsOverridePath,
+  readChannelModelOverrides,
+  writeChannelModelOverrides,
+  createChannelDownloadBatcher,
+  CAPTURE_VISIBLE_DROPDOWN_OPTIONS_JS,
+  INSTALL_READONLY_DROPDOWN_OBSERVER_JS,
+  buildCaptureLatestBatchImagesScript,
+  buildFillPromptScript,
+  sanitizeUploadImages,
+  writeImageToSystemClipboard,
+  buildUploadImagesScript,
+} = require('./channel-webview-helpers.cjs');
 
 const MAX_FETCH_BYTES = 260 * 1024 * 1024; // 260 MB ceiling for generated videos
 const MAX_UPLOAD_FILE_BYTES = 40 * 1024 * 1024;
@@ -160,10 +181,87 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
   const tempUploadRoot = path.join(dataDirectory, 'Temp', 'web-uploads');
   const tempDownloadRoot = path.join(dataDirectory, 'Temp', 'web-downloads');
   const userDownloadsRoot = path.join(dataDirectory, 'Downloads');
+  const channelProfilesRoot = getChannelProfilesRoot(app);
+  const channelDownloadsRoot = path.join(dataDirectory, 'Temp', 'channel-downloads');
+  const channelExtractRoot = path.join(dataDirectory, 'Temp', 'channel-extract');
 
   fs.mkdirSync(webBrowserRoot, { recursive: true });
   fs.mkdirSync(tempUploadRoot, { recursive: true });
   fs.mkdirSync(tempDownloadRoot, { recursive: true });
+  fs.mkdirSync(channelProfilesRoot, { recursive: true });
+  fs.mkdirSync(channelDownloadsRoot, { recursive: true });
+  fs.mkdirSync(channelExtractRoot, { recursive: true });
+
+  function emitChannelEvent(channelName, payload) {
+    try {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send(channelName, payload);
+      }
+    } catch {}
+  }
+
+  const channelBatcher = createChannelDownloadBatcher({
+    extractRoot: channelExtractRoot,
+    onBatchCompleted: (batch) => emitChannelEvent('channel:download-batch-completed', batch),
+  });
+
+  /** @type {Map<string, Electron.Session>} */
+  const channelSessions = new Map();
+
+  function channelTabId(site, profileId) {
+    const safeSite = normalizeChannelSite(site);
+    const safeProfile = sanitizeSegment(profileId, `${safeSite}_default`);
+    return `channel:${safeSite}:${safeProfile}`;
+  }
+
+  function getOrCreateChannelSession(site, profileId) {
+    const safeSite = normalizeChannelSite(site);
+    const safeProfile = sanitizeSegment(profileId, `${safeSite}_default`);
+    const key = `${safeSite}:${safeProfile}`;
+    const existing = channelSessions.get(key);
+    if (existing) return existing;
+
+    const storagePath = getChannelProfileDir(app, safeSite, safeProfile);
+    fs.mkdirSync(storagePath, { recursive: true });
+    const ses = session.fromPath(storagePath);
+
+    try {
+      const cleanUa = normalizeUserAgent(ses.getUserAgent());
+      if (cleanUa) ses.setUserAgent(cleanUa);
+    } catch {}
+
+    void ses.setProxy(buildElectronChannelProxyConfig(safeSite)).catch(() => {});
+
+    ses.on('will-download', (_event, item, wc) => {
+      const tabId = wc ? webContentsIdToTabId.get(wc.id) : channelTabId(safeSite, safeProfile);
+      const rawName = sanitizeFilename(item.getFilename(), 'channel-download.bin');
+      fs.mkdirSync(channelDownloadsRoot, { recursive: true });
+      const parsed = path.parse(rawName);
+      let dest = path.join(channelDownloadsRoot, `${Date.now()}-${rawName}`);
+      let idx = 1;
+      while (fs.existsSync(dest)) {
+        dest = path.join(channelDownloadsRoot, `${Date.now()}-${parsed.name}-${idx++}${parsed.ext}`);
+      }
+      item.setSavePath(dest);
+      item.once('done', (_doneEvent, state) => {
+        if (state !== 'completed') {
+          try { fs.rmSync(dest, { force: true }); } catch {}
+          return;
+        }
+        channelBatcher.ingestCompletedFile({
+          site: safeSite,
+          profileId: safeProfile,
+          tabId,
+          filePath: dest,
+          filename: rawName,
+          mimeType: item.getMimeType() || guessMimeFromFilename(rawName),
+        });
+      });
+    });
+
+    channelSessions.set(key, ses);
+    return ses;
+  }
 
   /** @type {Map<string, any>} */
   const tabs = new Map();
@@ -991,12 +1089,263 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     return { cookieCount, hasAuthCookie };
   });
 
+  // ======================== Channel Canvas Electron Fallback Bridge ========================
+  ipcMain.handle('channel:engine-info', async (event) => {
+    trusted(event);
+    return {
+      engine: 'electron',
+      profilesRoot: channelProfilesRoot,
+      overridePath: getChannelModelsOverridePath(app),
+    };
+  });
+
+  ipcMain.handle('channel:open-site', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    const safeUrl = payload?.url ? assertAllowedPublicHttpsUrl(payload.url) : CHANNEL_SITE_URLS[site];
+    const proxyPolicy = getChannelSiteProxyPolicy(site);
+
+    let tab = tabs.get(tabId);
+    if (!tab || tab.view.webContents.isDestroyed()) {
+      const ses = getOrCreateChannelSession(site, profileId);
+      const view = new WebContentsView({
+        webPreferences: {
+          session: ses,
+          nodeIntegration: false,
+          contextIsolation: true,
+          sandbox: true,
+          spellcheck: false,
+          backgroundThrottling: false,
+        },
+      });
+      const wc = view.webContents;
+      const cleanUa = normalizeUserAgent(wc.getUserAgent());
+      if (cleanUa) wc.setUserAgent(cleanUa);
+
+      wc.on('dom-ready', () => {
+        void wc
+          .executeJavaScript(
+            `try { Object.defineProperty(navigator, 'webdriver', { get: () => undefined }); } catch {} ${INSTALL_READONLY_DROPDOWN_OBSERVER_JS}`,
+          )
+          .catch(() => {});
+      });
+
+      tab = {
+        tabId,
+        siteId: site,
+        profileKey: `${site}_${profileId}`,
+        view,
+        session: ses,
+        lastUrl: safeUrl,
+        lastTitle: site,
+        activeTasks: 0,
+        debuggerAttached: false,
+      };
+      tabs.set(tabId, tab);
+      webContentsIdToTabId.set(wc.id, tabId);
+      void wc.loadURL(safeUrl).catch(() => {});
+    }
+
+    if (payload?.bounds) {
+      const parsed = sanitizeBounds(payload.bounds);
+      if (parsed) layoutState.bounds = parsed;
+    }
+    const visible = payload?.visible !== false;
+    layoutState.activeTabId = tabId;
+    layoutState.visible = visible;
+    applyLayout();
+    return { ok: true, tabId, engine: 'electron', proxyPolicy };
+  });
+
+  ipcMain.handle('channel:set-layout', async (event, payload) => {
+    trusted(event);
+    if (typeof payload?.visible === 'boolean') layoutState.visible = payload.visible;
+    if (payload?.site && payload?.profileId) {
+      layoutState.activeTabId = channelTabId(payload.site, payload.profileId);
+    }
+    if (payload?.bounds) {
+      const parsed = sanitizeBounds(payload.bounds);
+      if (parsed) layoutState.bounds = parsed;
+    }
+    applyLayout();
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:navigate', async (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(channelTabId(payload?.site, payload?.profileId));
+    if (!tab || tab.view.webContents.isDestroyed()) return { ok: false };
+    const safeUrl = assertAllowedPublicHttpsUrl(payload?.url);
+    await tab.view.webContents.loadURL(safeUrl);
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:reload', async (event, payload) => {
+    trusted(event);
+    const tab = tabs.get(channelTabId(payload?.site, payload?.profileId));
+    if (!tab || tab.view.webContents.isDestroyed()) return { ok: false };
+    tab.view.webContents.reload();
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:check-health', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const ses = getOrCreateChannelSession(site, profileId);
+    const domains = CHANNEL_SITE_DOMAINS[site] || [];
+    const hints = CHANNEL_AUTH_COOKIE_HINTS[site] || [];
+    let hasAuthCookie = false;
+    for (const domain of domains) {
+      try {
+        const list = await ses.cookies.get({ domain });
+        if (list.some((c) => hints.some((h) => c.name.toLowerCase().includes(h)) && Boolean(c.value))) {
+          hasAuthCookie = true;
+          break;
+        }
+      } catch {}
+    }
+    const result = { site, profileId, health: hasAuthCookie ? 'logged_in' : 'login_required' };
+    emitChannelEvent('channel:health-changed', result);
+    return result;
+  });
+
+  ipcMain.handle('channel:capture-dropdowns', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tab = tabs.get(channelTabId(site, profileId));
+    if (!tab || tab.view.webContents.isDestroyed()) return { site, labels: [] };
+    try {
+      const res = await tab.view.webContents.executeJavaScript(CAPTURE_VISIBLE_DROPDOWN_OPTIONS_JS);
+      const labels = Array.isArray(res?.labels) ? res.labels : [];
+      if (labels.length) emitChannelEvent('channel:dropdown-detected', { site, profileId, labels });
+      return { site, labels };
+    } catch {
+      return { site, labels: [] };
+    }
+  });
+
+  ipcMain.handle('channel:capture-latest-images', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tab = tabs.get(channelTabId(site, profileId));
+    if (!tab || tab.view.webContents.isDestroyed()) return { ok: false, items: [] };
+    const maxCount = Number(payload?.maxCount) || 4;
+    const res = await tab.view.webContents.executeJavaScript(buildCaptureLatestBatchImagesScript(maxCount));
+    return { ok: Boolean(res?.ok), items: Array.isArray(res?.items) ? res.items : [] };
+  });
+
+  ipcMain.handle('channel:fill-prompt', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tab = tabs.get(channelTabId(site, profileId));
+    if (!tab || tab.view.webContents.isDestroyed()) {
+      return { ok: false, filled: false, submitted: false, reason: 'webview_not_ready' };
+    }
+    const prompt = String(payload?.prompt || '');
+    const autoSubmit = payload?.autoSubmit !== false;
+    try {
+      const res = await tab.view.webContents.executeJavaScript(buildFillPromptScript(prompt, autoSubmit));
+      return {
+        ok: Boolean(res?.ok),
+        filled: Boolean(res?.filled),
+        submitted: Boolean(res?.submitted),
+        ...(res?.reason ? { reason: String(res.reason) } : {}),
+      };
+    } catch (err) {
+      return { ok: false, filled: false, submitted: false, reason: String(err?.message || err) };
+    }
+  });
+
+  ipcMain.handle('channel:upload-images', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tab = tabs.get(channelTabId(site, profileId));
+    const cleanImages = sanitizeUploadImages(payload?.images);
+    if (!cleanImages.length) {
+      return { ok: false, uploaded: false, count: 0, reason: 'empty_images' };
+    }
+    if (!tab || tab.view.webContents.isDestroyed()) {
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: 'webview_not_ready',
+      };
+    }
+    try {
+      const res = await tab.view.webContents.executeJavaScript(buildUploadImagesScript(cleanImages));
+      if (res && res.uploaded) {
+        return {
+          ok: true,
+          uploaded: true,
+          method: res.method,
+          count: Number(res.count) || cleanImages.length,
+        };
+      }
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: String(res?.reason || 'no_upload_target'),
+      };
+    } catch (err) {
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: String(err?.message || err),
+      };
+    }
+  });
+
+  ipcMain.handle('channel:read-model-overrides', async (event) => {
+    trusted(event);
+    return readChannelModelOverrides(app);
+  });
+
+  ipcMain.handle('channel:write-model-overrides', async (event, data) => {
+    trusted(event);
+    return writeChannelModelOverrides(app, data);
+  });
+
+  async function flushProfiles() {
+    channelBatcher.flushAll();
+    const allSessions = new Set([...sessions.values(), ...channelSessions.values()]);
+    for (const ses of allSessions) {
+      try { await ses.cookies.flushStore(); } catch {}
+      try { ses.flushStorageData(); } catch {}
+    }
+    return { ok: true };
+  }
+
+  ipcMain.handle('channel:flush-profiles', async (event) => {
+    trusted(event);
+    return await flushProfiles();
+  });
+
   function hideAll() {
     layoutState.visible = false;
     applyLayout();
   }
 
   function destroyAll() {
+    channelBatcher.flushAll();
     for (const event of ownerEvents) win.removeListener(event, applyLayout);
     for (const [captureId, entry] of downloadCaptures.entries()) {
       clearTimeout(entry.timer);
@@ -1015,7 +1364,7 @@ function createWebBrowserManager({ win, dataDirectory, trusted, logError }) {
     try { fs.rmSync(tempDownloadRoot, { recursive: true, force: true }); } catch {}
   }
 
-  return { hideAll, destroyAll };
+  return { hideAll, destroyAll, flushProfiles, engine: 'electron' };
 }
 
 module.exports = {

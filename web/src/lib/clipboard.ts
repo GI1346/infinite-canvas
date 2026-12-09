@@ -10,6 +10,11 @@
  * 并对文本回退到 execCommand，尽量让"偶尔失败"变成"要么成功要么明确报错"。
  */
 
+import {
+    UNIVERSAL_CLIPBOARD_ENVELOPE_TYPE,
+    type UniversalClipboardEnvelopeV1,
+} from "@/types/channel-canvas";
+
 type NativeClipboardPayload = { text?: string; png?: ArrayBuffer };
 type NativeClipboardRead = { text: string; png: Uint8Array | ArrayBuffer | null };
 type NativeClipboardPeek = { text: string; hasImage: boolean };
@@ -172,4 +177,60 @@ export function peekNativeClipboard(): NativeClipboardPeek | null {
 /** 文本跨程序往返时换行会被平台改成 CRLF，比对前先统一。 */
 export function normalizeClipboardText(text: string) {
     return text.replace(/\r\n?/g, "\n").trim();
+}
+
+export { UNIVERSAL_CLIPBOARD_ENVELOPE_TYPE };
+
+/** 序列化跨画布通用节点剪贴板信封（blinkflow-universal-nodes-v1）。 */
+export function serializeUniversalClipboardEnvelope(envelope: UniversalClipboardEnvelopeV1): string {
+    return JSON.stringify(envelope);
+}
+
+/** 尝试解析剪贴板文本中的跨画布信封；非信封或损坏 JSON 返回 null，不抛异常。 */
+export function parseUniversalClipboardEnvelope(text: string | null | undefined): UniversalClipboardEnvelopeV1 | null {
+    if (!text) return null;
+    const trimmed = normalizeClipboardText(text);
+    if (!trimmed.startsWith("{") || !trimmed.includes(UNIVERSAL_CLIPBOARD_ENVELOPE_TYPE)) return null;
+    try {
+        const parsed = JSON.parse(trimmed) as Partial<UniversalClipboardEnvelopeV1> | null;
+        if (
+            !parsed ||
+            parsed.type !== UNIVERSAL_CLIPBOARD_ENVELOPE_TYPE ||
+            parsed.version !== 1 ||
+            (parsed.sourceCanvas !== "rabbit" && parsed.sourceCanvas !== "channel") ||
+            !parsed.bounds ||
+            typeof parsed.bounds.x !== "number" ||
+            typeof parsed.bounds.y !== "number" ||
+            typeof parsed.bounds.width !== "number" ||
+            typeof parsed.bounds.height !== "number" ||
+            !Array.isArray(parsed.nodes) ||
+            !Array.isArray(parsed.edges)
+        ) {
+            return null;
+        }
+        return parsed as UniversalClipboardEnvelopeV1;
+    } catch {
+        return null;
+    }
+}
+
+/** 写入跨画布节点信封到系统剪贴板。 */
+export async function writeUniversalClipboard(envelope: UniversalClipboardEnvelopeV1): Promise<void> {
+    await writeClipboardText(serializeUniversalClipboardEnvelope(envelope));
+}
+
+/** 读取系统剪贴板并自动识别是否包含跨画布节点信封，兼容原有普通文本/图片粘贴。 */
+export async function readUniversalClipboard(): Promise<{
+    envelope: UniversalClipboardEnvelopeV1 | null;
+    rawText: string;
+    images: Blob[];
+    html: string;
+}> {
+    const raw = await readCanvasClipboard();
+    return {
+        envelope: parseUniversalClipboardEnvelope(raw.text),
+        rawText: raw.text,
+        images: raw.images,
+        html: raw.html,
+    };
 }

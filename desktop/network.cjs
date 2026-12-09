@@ -567,6 +567,38 @@ function createNetworkProxy({ origin, token, fetch: nativeFetch, version }) {
   } };
 }
 
+const CHANNEL_SITE_PROXY_POLICY = Object.freeze({
+  gemini: 'overseas_proxy',
+  flow: 'overseas_proxy',
+  doubao: 'direct',
+  libtv: 'direct',
+});
+
+const CHANNEL_SITE_MEDIA_CDNS = Object.freeze({
+  gemini: ['gemini.google.com', '*.googleusercontent.com', '*.ggpht.com', '*.gstatic.com', 'storage.googleapis.com'],
+  flow: ['flow.google.com', 'labs.google', '*.googleusercontent.com', '*.ggpht.com', '*.gstatic.com', 'storage.googleapis.com'],
+  doubao: ['www.doubao.com', '*.doubao.com', '*.bytedance.com', '*.byteimg.com', '*.volces.com'],
+  libtv: ['www.liblib.tv', '*.liblib.tv', '*.liblibai.com', '*.liblib.art'],
+});
+
+/**
+ * 渠道画布 4 站点域名级固定代理策略（绝不篡改任何 Cookie / Referer / Origin）：
+ * - gemini / flow 及其图片视频 CDN（*.googleusercontent.com、*.ggpht.com、*.gstatic.com、storage.googleapis.com）：统一走海外系统代理（overseas_proxy）
+ * - doubao / libtv 及其国内 CDN：统一强制 DIRECT 直连（direct），避免被 VPN 代理劫持或限速
+ */
+function getChannelSiteProxyPolicy(site) {
+  const key = String(site || '').trim().toLowerCase();
+  return CHANNEL_SITE_PROXY_POLICY[key] || 'overseas_proxy';
+}
+
+function buildElectronChannelProxyConfig(site) {
+  const policy = getChannelSiteProxyPolicy(site);
+  if (policy === 'direct') {
+    return { mode: 'direct' };
+  }
+  return { mode: 'system' };
+}
+
 module.exports = {
   createNetworkProxy,
   createElectronNetFetch,
@@ -575,4 +607,8 @@ module.exports = {
   isLoopbackOrPrivateHost,
   extractNetworkErrorCode,
   isSafeFallbackError,
+  CHANNEL_SITE_PROXY_POLICY,
+  CHANNEL_SITE_MEDIA_CDNS,
+  getChannelSiteProxyPolicy,
+  buildElectronChannelProxyConfig,
 };

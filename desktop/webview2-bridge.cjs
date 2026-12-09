@@ -1,8 +1,28 @@
-const { app, ipcMain, screen, powerSaveBlocker } = require('electron');
+const { app, clipboard, ipcMain, nativeImage, screen, powerSaveBlocker } = require('electron');
 const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const crypto = require('node:crypto');
+const { getChannelSiteProxyPolicy } = require('./network.cjs');
+const {
+  CHANNEL_SITE_URLS,
+  CHANNEL_SITE_DOMAINS,
+  CHANNEL_AUTH_COOKIE_HINTS,
+  normalizeChannelSite,
+  sanitizeSegment,
+  getChannelProfilesRoot,
+  getChannelModelsOverridePath,
+  readChannelModelOverrides,
+  writeChannelModelOverrides,
+  createChannelDownloadBatcher,
+  CAPTURE_VISIBLE_DROPDOWN_OPTIONS_JS,
+  INSTALL_READONLY_DROPDOWN_OBSERVER_JS,
+  buildCaptureLatestBatchImagesScript,
+  buildFillPromptScript,
+  sanitizeUploadImages,
+  writeImageToSystemClipboard,
+  buildUploadImagesScript,
+} = require('./channel-webview-helpers.cjs');
 
 const MAX_FETCH_BYTES = 260 * 1024 * 1024;
 const MAX_UPLOAD_FILE_BYTES = 40 * 1024 * 1024;
@@ -48,11 +68,36 @@ function createWebView2BrowserManager({
   const tempUploadRoot = path.join(dataDirectory, 'Temp', 'web-uploads');
   const tempDownloadRoot = path.join(dataDirectory, 'Temp', 'web-downloads');
   const userDownloadsRoot = path.join(dataDirectory, 'Downloads');
+  const channelProfilesRoot = getChannelProfilesRoot(app);
+  const channelDownloadsRoot = path.join(dataDirectory, 'Temp', 'channel-downloads');
+  const channelExtractRoot = path.join(dataDirectory, 'Temp', 'channel-extract');
 
   fs.mkdirSync(webBrowserRoot, { recursive: true });
   fs.mkdirSync(tempUploadRoot, { recursive: true });
   fs.mkdirSync(tempDownloadRoot, { recursive: true });
   fs.mkdirSync(userDownloadsRoot, { recursive: true });
+  fs.mkdirSync(channelProfilesRoot, { recursive: true });
+  fs.mkdirSync(channelDownloadsRoot, { recursive: true });
+  fs.mkdirSync(channelExtractRoot, { recursive: true });
+
+  function emitChannelEvent(channelName, payload) {
+    try {
+      if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+        win.webContents.send(channelName, payload);
+      }
+    } catch {}
+  }
+
+  const channelBatcher = createChannelDownloadBatcher({
+    extractRoot: channelExtractRoot,
+    onBatchCompleted: (batch) => emitChannelEvent('channel:download-batch-completed', batch),
+  });
+
+  function channelTabId(site, profileId) {
+    const safeSite = normalizeChannelSite(site);
+    const safeProfile = sanitizeSegment(profileId, `${safeSite}_default`);
+    return `channel:${safeSite}:${safeProfile}`;
+  }
 
   let child = null;
   let readyPromise = null;
@@ -180,6 +225,19 @@ function createWebView2BrowserManager({
       return;
     }
 
+    if (msg.event === 'channel-download-completed') {
+      const payload = msg.payload || {};
+      channelBatcher.ingestCompletedFile({
+        site: payload.site,
+        profileId: payload.profileId,
+        tabId: payload.tabId,
+        filePath: payload.filePath,
+        filename: payload.filename,
+        mimeType: payload.mimeType,
+      });
+      return;
+    }
+
     if (msg.event === 'download-done') {
       const payload = msg.payload || {};
       const entry = downloadCaptures.get(String(payload.captureId || ''));
@@ -240,6 +298,8 @@ function createWebView2BrowserManager({
         '--data-dir', webBrowserRoot,
         '--temp-download-dir', tempDownloadRoot,
         '--downloads-dir', userDownloadsRoot,
+        '--channel-profiles-dir', channelProfilesRoot,
+        '--channel-downloads-dir', channelDownloadsRoot,
       ];
       const proc = spawn(exePath, args, {
         cwd: path.dirname(exePath),
@@ -555,6 +615,235 @@ function createWebView2BrowserManager({
     return await rpc('checkCookies', { profileKey: safeProfile, domains, authCookieNames }, 20000);
   });
 
+  // ======================== Channel Canvas WebView2 Bridge ========================
+  ipcMain.handle('channel:engine-info', async (event) => {
+    trusted(event);
+    return {
+      engine: 'webview2',
+      profilesRoot: channelProfilesRoot,
+      overridePath: getChannelModelsOverridePath(app),
+    };
+  });
+
+  ipcMain.handle('channel:open-site', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    const url = payload?.url ? assertAllowedPublicHttpsUrl(payload.url) : CHANNEL_SITE_URLS[site];
+    const proxyPolicy = getChannelSiteProxyPolicy(site);
+    if (payload?.bounds) {
+      const parsed = sanitizeBounds(payload.bounds);
+      if (parsed) lastDipBounds = parsed;
+    }
+    const visible = payload?.visible !== false;
+    if (visible) {
+      layoutState.visible = true;
+      layoutState.activeTabId = tabId;
+    }
+    await rpc('openTab', {
+      tabId,
+      url,
+      siteId: site,
+      profileKey: `${site}_${profileId}`,
+      channelSite: site,
+      channelProfileId: profileId,
+      proxyPolicy,
+      activate: Boolean(visible && isOwnerVisible()),
+      bounds: dipToPhysicalBounds(payload?.bounds),
+    }, 60000);
+    void rpc('eval', { tabId, script: INSTALL_READONLY_DROPDOWN_OBSERVER_JS }, 15000).catch(() => {});
+    return { ok: true, tabId, engine: 'webview2', proxyPolicy };
+  });
+
+  ipcMain.handle('channel:set-layout', async (event, payload) => {
+    trusted(event);
+    if (typeof payload?.visible === 'boolean') layoutState.visible = payload.visible;
+    if (payload?.site && payload?.profileId) {
+      layoutState.activeTabId = channelTabId(payload.site, payload.profileId);
+    }
+    if (payload?.bounds) {
+      const parsed = sanitizeBounds(payload.bounds);
+      if (parsed) lastDipBounds = parsed;
+    }
+    if (!child && !layoutState.visible) return { ok: true };
+    await rpc('setLayout', layoutPayload());
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:navigate', async (event, payload) => {
+    trusted(event);
+    const tabId = channelTabId(payload?.site, payload?.profileId);
+    const safeUrl = assertAllowedPublicHttpsUrl(payload?.url);
+    await rpc('navigate', { tabId, url: safeUrl });
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:reload', async (event, payload) => {
+    trusted(event);
+    const tabId = channelTabId(payload?.site, payload?.profileId);
+    await rpc('navAction', { tabId, action: 'reload' });
+    return { ok: true };
+  });
+
+  ipcMain.handle('channel:check-health', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const profileDir = path.join(channelProfilesRoot, site, profileId, 'EBWebView');
+    if (!child && !fs.existsSync(profileDir)) {
+      const result = { site, profileId, health: 'login_required' };
+      emitChannelEvent('channel:health-changed', result);
+      return result;
+    }
+    try {
+      const res = await rpc('checkCookies', {
+        profileKey: `${site}_${profileId}`,
+        channelSite: site,
+        channelProfileId: profileId,
+        domains: CHANNEL_SITE_DOMAINS[site] || [],
+        authCookieNames: CHANNEL_AUTH_COOKIE_HINTS[site] || [],
+      }, 20000);
+      const health = res?.hasAuthCookie ? 'logged_in' : 'login_required';
+      const result = { site, profileId, health };
+      emitChannelEvent('channel:health-changed', result);
+      return result;
+    } catch {
+      const result = { site, profileId, health: 'proxy_error' };
+      emitChannelEvent('channel:health-changed', result);
+      return result;
+    }
+  });
+
+  ipcMain.handle('channel:capture-dropdowns', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    if (!child) return { site, labels: [] };
+    try {
+      await rpc('eval', { tabId, script: INSTALL_READONLY_DROPDOWN_OBSERVER_JS }, 15000).catch(() => {});
+      const evalRes = await rpc('eval', { tabId, script: CAPTURE_VISIBLE_DROPDOWN_OPTIONS_JS }, 20000);
+      const labels = Array.isArray(evalRes?.labels) ? evalRes.labels : [];
+      if (labels.length) {
+        emitChannelEvent('channel:dropdown-detected', { site, profileId, labels });
+      }
+      return { site, labels };
+    } catch {
+      return { site, labels: [] };
+    }
+  });
+
+  ipcMain.handle('channel:capture-latest-images', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    const maxCount = Number(payload?.maxCount) || 4;
+    if (!child) return { ok: false, items: [] };
+    const evalRes = await rpc('eval', { tabId, script: buildCaptureLatestBatchImagesScript(maxCount) }, 30000);
+    const items = Array.isArray(evalRes?.items) ? evalRes.items : [];
+    return { ok: Boolean(evalRes?.ok), items };
+  });
+
+  ipcMain.handle('channel:fill-prompt', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    const prompt = String(payload?.prompt || '');
+    const autoSubmit = payload?.autoSubmit !== false;
+    if (!child) return { ok: false, filled: false, submitted: false, reason: 'webview_not_ready' };
+    try {
+      const res = await rpc('eval', { tabId, script: buildFillPromptScript(prompt, autoSubmit) }, 20000);
+      return {
+        ok: Boolean(res?.ok),
+        filled: Boolean(res?.filled),
+        submitted: Boolean(res?.submitted),
+        ...(res?.reason ? { reason: String(res.reason) } : {}),
+      };
+    } catch (err) {
+      return { ok: false, filled: false, submitted: false, reason: String(err?.message || err) };
+    }
+  });
+
+  ipcMain.handle('channel:upload-images', async (event, payload) => {
+    trusted(event);
+    const site = normalizeChannelSite(payload?.site);
+    const profileId = sanitizeSegment(payload?.profileId, `${site}_default`);
+    const tabId = channelTabId(site, profileId);
+    const cleanImages = sanitizeUploadImages(payload?.images);
+    if (!cleanImages.length) {
+      return { ok: false, uploaded: false, count: 0, reason: 'empty_images' };
+    }
+    if (!child) {
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: 'webview_not_ready',
+      };
+    }
+    try {
+      const res = await rpc('eval', { tabId, script: buildUploadImagesScript(cleanImages) }, 30000);
+      if (res && res.uploaded) {
+        return {
+          ok: true,
+          uploaded: true,
+          method: res.method,
+          count: Number(res.count) || cleanImages.length,
+        };
+      }
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: String(res?.reason || 'no_upload_target'),
+      };
+    } catch (err) {
+      const copied = writeImageToSystemClipboard({ clipboard, nativeImage }, cleanImages);
+      return {
+        ok: false,
+        uploaded: false,
+        method: 'clipboard_fallback',
+        count: cleanImages.length,
+        copiedToClipboard: copied,
+        reason: String(err?.message || err),
+      };
+    }
+  });
+
+  ipcMain.handle('channel:read-model-overrides', async (event) => {
+    trusted(event);
+    return readChannelModelOverrides(app);
+  });
+
+  ipcMain.handle('channel:write-model-overrides', async (event, data) => {
+    trusted(event);
+    return writeChannelModelOverrides(app, data);
+  });
+
+  async function flushProfiles() {
+    channelBatcher.flushAll();
+    if (child && !child.killed && child.exitCode === null) {
+      try {
+        await rpc('flushProfiles', {}, 4000);
+      } catch {}
+    }
+    return { ok: true };
+  }
+
+  ipcMain.handle('channel:flush-profiles', async (event) => {
+    trusted(event);
+    return await flushProfiles();
+  });
+
   function hideAll() {
     layoutState.visible = false;
     pushCurrentLayout();
@@ -563,6 +852,7 @@ function createWebView2BrowserManager({
   function destroyAll() {
     clearTimeout(layoutTimer);
     clearHostTasks();
+    channelBatcher.flushAll();
     try {
       if (!win.isDestroyed()) {
         win.removeListener('move', onWinGeometryChange);
@@ -592,7 +882,7 @@ function createWebView2BrowserManager({
     try { fs.rmSync(tempDownloadRoot, { recursive: true, force: true }); } catch {}
   }
 
-  return { hideAll, destroyAll, engine: 'webview2' };
+  return { hideAll, destroyAll, flushProfiles, engine: 'webview2' };
 }
 
 module.exports = { createWebView2BrowserManager, resolveWebView2HostExe };

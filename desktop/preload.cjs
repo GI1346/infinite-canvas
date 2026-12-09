@@ -67,3 +67,34 @@ contextBridge.exposeInMainWorld('blinkflowBrowser', {
     return () => ipcRenderer.removeListener('browser:tab-event', listener);
   },
 });
+
+contextBridge.exposeInMainWorld('channelWebview', {
+  getEngineInfo: () => ipcRenderer.invoke('channel:engine-info'),
+  openSite: (payload) => ipcRenderer.invoke('channel:open-site', payload),
+  setLayout: (payload) => ipcRenderer.invoke('channel:set-layout', payload),
+  navigate: (payload) => ipcRenderer.invoke('channel:navigate', payload),
+  reload: (payload) => ipcRenderer.invoke('channel:reload', payload),
+  checkHealth: (payload) => ipcRenderer.invoke('channel:check-health', payload),
+  captureVisibleDropdownOptions: (payload) => ipcRenderer.invoke('channel:capture-dropdowns', payload),
+  captureLatestBatchImages: (payload) => ipcRenderer.invoke('channel:capture-latest-images', payload),
+  fillPrompt: (payload) => ipcRenderer.invoke('channel:fill-prompt', payload),
+  uploadImages: (payload) => ipcRenderer.invoke('channel:upload-images', payload),
+  readModelOverrides: () => ipcRenderer.invoke('channel:read-model-overrides'),
+  writeModelOverrides: (data) => ipcRenderer.invoke('channel:write-model-overrides', data),
+  flushProfiles: () => ipcRenderer.invoke('channel:flush-profiles'),
+  onHealthChanged: (handler) => {
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on('channel:health-changed', listener);
+    return () => ipcRenderer.removeListener('channel:health-changed', listener);
+  },
+  onDropdownDetected: (handler) => {
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on('channel:dropdown-detected', listener);
+    return () => ipcRenderer.removeListener('channel:dropdown-detected', listener);
+  },
+  onDownloadBatchCompleted: (handler) => {
+    const listener = (_event, data) => handler(data);
+    ipcRenderer.on('channel:download-batch-completed', listener);
+    return () => ipcRenderer.removeListener('channel:download-batch-completed', listener);
+  },
+});

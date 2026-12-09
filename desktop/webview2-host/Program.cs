@@ -94,6 +94,8 @@ namespace BlinkFlowWebView2Host
         public string TabId;
         public string SiteId;
         public string ProfileKey;
+        public string ChannelSite = "";
+        public string ChannelProfileId = "";
         public WebView2 Control;
         public TabHostForm Window;
         public TabLayoutMode LayoutMode;
@@ -132,6 +134,8 @@ namespace BlinkFlowWebView2Host
         private readonly string _webBrowserRoot;
         private readonly string _tempDownloadRoot;
         private readonly string _userDownloadsRoot;
+        private readonly string _channelProfilesRoot;
+        private readonly string _channelDownloadsRoot;
         private readonly StreamWriter _stdout;
         private readonly object _stdoutLock = new object();
         private readonly object _mediaCacheLock = new object();
@@ -177,17 +181,21 @@ namespace BlinkFlowWebView2Host
             "ssl.ptlogin2.qq.com"
         };
 
-        public HostForm(IntPtr parentHwnd, string webBrowserRoot, string tempDownloadRoot, string userDownloadsRoot, StreamWriter stdout)
+        public HostForm(IntPtr parentHwnd, string webBrowserRoot, string tempDownloadRoot, string userDownloadsRoot, string channelProfilesRoot, string channelDownloadsRoot, StreamWriter stdout)
         {
             _parentHwnd = parentHwnd;
             _webBrowserRoot = webBrowserRoot;
             _tempDownloadRoot = tempDownloadRoot;
             _userDownloadsRoot = userDownloadsRoot;
+            _channelProfilesRoot = channelProfilesRoot;
+            _channelDownloadsRoot = channelDownloadsRoot;
             _stdout = stdout;
 
             Directory.CreateDirectory(_webBrowserRoot);
             Directory.CreateDirectory(_tempDownloadRoot);
             Directory.CreateDirectory(_userDownloadsRoot);
+            Directory.CreateDirectory(_channelProfilesRoot);
+            Directory.CreateDirectory(_channelDownloadsRoot);
 
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -453,6 +461,37 @@ namespace BlinkFlowWebView2Host
             }
         }
 
+        private Task<CoreWebView2Environment> GetOrCreateChannelEnvAsync(string channelSite, string channelProfileId, string proxyPolicy)
+        {
+            string safeSite = SanitizeProfileKey(channelSite);
+            string safeProfile = SanitizeProfileKey(channelProfileId);
+            string envKey = "channel:" + safeSite + ":" + safeProfile;
+            Task<CoreWebView2Environment> existing;
+            if (_envTasks.TryGetValue(envKey, out existing)) return existing;
+
+            string userDataDir = Path.Combine(_channelProfilesRoot, safeSite, safeProfile);
+            Directory.CreateDirectory(userDataDir);
+            string extraArgs = WebView2BrowserArgs
+                + " --disable-blink-features=AutomationControlled"
+                + " --disable-background-timer-throttling"
+                + " --disable-renderer-backgrounding"
+                + " --disable-backgrounding-occluded-windows"
+                + " --disable-features=TrackingProtection3pcd,ThirdPartyStoragePartitioning";
+            if (string.Equals(proxyPolicy, "direct", StringComparison.OrdinalIgnoreCase))
+            {
+                extraArgs += " --no-proxy-server";
+            }
+            else
+            {
+                // 海外代理站点（gemini / flow）关闭 QUIC，避免本地代理不转发 UDP 导致 Google 图片/视频 CDN 挂起
+                extraArgs += " --disable-quic";
+            }
+            CoreWebView2EnvironmentOptions opts = new CoreWebView2EnvironmentOptions(extraArgs);
+            Task<CoreWebView2Environment> task = CoreWebView2Environment.CreateAsync(null, userDataDir, opts);
+            _envTasks[envKey] = task;
+            return task;
+        }
+
         private Task<CoreWebView2Environment> GetOrCreateEnvAsync(string profileKey)
         {
             string safe = ResolveStorageProfileKey(profileKey);
@@ -563,6 +602,9 @@ namespace BlinkFlowWebView2Host
             string url = GetString(p, "url", "").Trim();
             string siteId = GetString(p, "siteId", "").Trim();
             string profileKey = SanitizeProfileKey(GetString(p, "profileKey", string.IsNullOrEmpty(siteId) ? "default" : (siteId + "-default")));
+            string channelSite = GetString(p, "channelSite", "").Trim().ToLowerInvariant();
+            string channelProfileId = GetString(p, "channelProfileId", "").Trim();
+            string proxyPolicy = GetString(p, "proxyPolicy", "overseas_proxy").Trim().ToLowerInvariant();
             bool activate = GetBool(p, "activate", false);
 
             ApplyBoundsFromDict(p);
@@ -570,7 +612,9 @@ namespace BlinkFlowWebView2Host
             TabState tab;
             if (!_tabs.TryGetValue(tabId, out tab) || tab.Control == null || tab.Control.IsDisposed)
             {
-                CoreWebView2Environment env = await GetOrCreateEnvAsync(profileKey);
+                CoreWebView2Environment env = !string.IsNullOrEmpty(channelSite)
+                    ? await GetOrCreateChannelEnvAsync(channelSite, string.IsNullOrEmpty(channelProfileId) ? (channelSite + "_default") : channelProfileId, proxyPolicy)
+                    : await GetOrCreateEnvAsync(profileKey);
                 TabHostForm window = new TabHostForm();
                 NativeMethods.SetWindowLongPtr(window.Handle, NativeMethods.GWLP_HWNDPARENT, IntPtr.Zero);
                 NativeMethods.ShowWindow(window.Handle, NativeMethods.SW_HIDE);
@@ -582,6 +626,8 @@ namespace BlinkFlowWebView2Host
                     TabId = tabId,
                     SiteId = siteId,
                     ProfileKey = profileKey,
+                    ChannelSite = channelSite,
+                    ChannelProfileId = string.IsNullOrEmpty(channelProfileId) ? (channelSite + "_default") : SanitizeProfileKey(channelProfileId),
                     Control = wv,
                     Window = window,
                     Env = env,
@@ -595,6 +641,15 @@ namespace BlinkFlowWebView2Host
                 try
                 {
                     await wv.EnsureCoreWebView2Async(env);
+                    try
+                    {
+                        // 关闭跟踪防护，放行跨站第三方 Cookie（解决 gemini/flow/豆包/LibTV 跨 CDN 私密图/视频卡模糊占位）
+                        if (wv.CoreWebView2 != null && wv.CoreWebView2.Profile != null)
+                        {
+                            wv.CoreWebView2.Profile.PreferredTrackingPreventionLevel = CoreWebView2TrackingPreventionLevel.None;
+                        }
+                    }
+                    catch { }
                     if (string.Equals(ResolveStorageProfileKey(profileKey), "default", StringComparison.Ordinal))
                     {
                         await MigrateLegacyDefaultCookiesIfNeededAsync(wv.CoreWebView2);
@@ -866,6 +921,39 @@ namespace BlinkFlowWebView2Host
                                 { "captureId", pending.CaptureId },
                                 { "ok", false },
                                 { "error", "下载中断：" + op.InterruptReason.ToString() }
+                            });
+                        }
+                    };
+                    return;
+                }
+
+                // Channel Canvas tab download: save with unique filename (never overwrite) and notify batch aggregator.
+                if (!string.IsNullOrEmpty(tab.ChannelSite))
+                {
+                    Directory.CreateDirectory(_channelDownloadsRoot);
+                    string chNameOnly = Path.GetFileNameWithoutExtension(rawName);
+                    string chExt = Path.GetExtension(rawName);
+                    string chDest = Path.Combine(_channelDownloadsRoot, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "-" + rawName);
+                    int chIdx = 1;
+                    while (File.Exists(chDest))
+                    {
+                        chDest = Path.Combine(_channelDownloadsRoot, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + "-" + chNameOnly + "-" + (chIdx++) + chExt);
+                    }
+                    args.ResultFilePath = chDest;
+                    args.Handled = true;
+                    CoreWebView2DownloadOperation chOp = args.DownloadOperation;
+                    chOp.StateChanged += delegate
+                    {
+                        if (chOp.State == CoreWebView2DownloadState.Completed)
+                        {
+                            EmitEvent("channel-download-completed", new Dictionary<string, object>
+                            {
+                                { "tabId", tab.TabId },
+                                { "site", tab.ChannelSite },
+                                { "profileId", tab.ChannelProfileId },
+                                { "filePath", chDest },
+                                { "filename", rawName },
+                                { "mimeType", chOp.MimeType ?? "" }
                             });
                         }
                     };
@@ -1331,10 +1419,55 @@ namespace BlinkFlowWebView2Host
             return wv.CoreWebView2.CookieManager;
         }
 
+        private async Task<CoreWebView2CookieManager> GetCookieManagerForChannelAsync(string channelSite, string channelProfileId)
+        {
+            string safeSite = SanitizeProfileKey(channelSite);
+            string safeProfile = SanitizeProfileKey(string.IsNullOrEmpty(channelProfileId) ? (safeSite + "_default") : channelProfileId);
+            string probeKey = "channel:" + safeSite + ":" + safeProfile;
+            foreach (KeyValuePair<string, TabState> kv in _tabs)
+            {
+                TabState t = kv.Value;
+                if (t.Ready && t.Control != null && !t.Control.IsDisposed && t.Control.CoreWebView2 != null
+                    && string.Equals(t.ChannelSite, safeSite, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(t.ChannelProfileId, safeProfile, StringComparison.OrdinalIgnoreCase))
+                {
+                    return t.Control.CoreWebView2.CookieManager;
+                }
+            }
+            WebView2 probe;
+            if (_cookieProbes.TryGetValue(probeKey, out probe) && !probe.IsDisposed && probe.CoreWebView2 != null)
+            {
+                return probe.CoreWebView2.CookieManager;
+            }
+            string existingDir = Path.Combine(_channelProfilesRoot, safeSite, safeProfile, "EBWebView");
+            if (!Directory.Exists(existingDir)) return null;
+            string policy = (safeSite == "doubao" || safeSite == "libtv") ? "direct" : "overseas_proxy";
+            CoreWebView2Environment env = await GetOrCreateChannelEnvAsync(safeSite, safeProfile, policy);
+            WebView2 wv = new WebView2();
+            wv.Bounds = new Rectangle(0, 0, 100, 100);
+            wv.Visible = false;
+            Controls.Add(wv);
+            await wv.EnsureCoreWebView2Async(env);
+            try
+            {
+                if (wv.CoreWebView2 != null && wv.CoreWebView2.Profile != null)
+                {
+                    wv.CoreWebView2.Profile.PreferredTrackingPreventionLevel = CoreWebView2TrackingPreventionLevel.None;
+                }
+            }
+            catch { }
+            _cookieProbes[probeKey] = wv;
+            return wv.CoreWebView2.CookieManager;
+        }
+
         private async Task<object> HandleCheckCookiesAsync(Dictionary<string, object> p)
         {
+            string channelSite = GetString(p, "channelSite", "").Trim().ToLowerInvariant();
+            string channelProfileId = GetString(p, "channelProfileId", "").Trim();
             string profileKey = SanitizeProfileKey(GetString(p, "profileKey", "default"));
-            CoreWebView2CookieManager cm = await GetCookieManagerForProfileAsync(profileKey, true);
+            CoreWebView2CookieManager cm = !string.IsNullOrEmpty(channelSite)
+                ? await GetCookieManagerForChannelAsync(channelSite, channelProfileId)
+                : await GetCookieManagerForProfileAsync(profileKey, true);
             if (cm == null)
             {
                 return new Dictionary<string, object> { { "cookieCount", 0 }, { "hasAuthCookie", false } };
@@ -1694,6 +1827,12 @@ namespace BlinkFlowWebView2Host
                 {
                     result = await HandleCheckCookiesAsync(p);
                 }
+                else if (method == "flushProfiles")
+                {
+                    // Allow in-flight cookie/storage writes to settle without suspending any tab.
+                    await Task.Delay(150);
+                    result = true;
+                }
                 else if (method == "shutdown")
                 {
                     if (!string.IsNullOrEmpty(id))
@@ -1776,6 +1915,8 @@ namespace BlinkFlowWebView2Host
             string dataDir = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "WebBrowser");
             string tempDownloadDir = Path.Combine(Path.GetTempPath(), "blinkflow-web-downloads");
             string downloadsDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+            string channelProfilesDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "BlinkFlow", "channel-profiles");
+            string channelDownloadsDir = Path.Combine(Path.GetTempPath(), "blinkflow-channel-downloads");
 
             for (int i = 0; i < args.Length - 1; i++)
             {
@@ -1793,12 +1934,14 @@ namespace BlinkFlowWebView2Host
                 else if (args[i] == "--data-dir") { dataDir = args[i + 1]; i++; }
                 else if (args[i] == "--temp-download-dir") { tempDownloadDir = args[i + 1]; i++; }
                 else if (args[i] == "--downloads-dir") { downloadsDir = args[i + 1]; i++; }
+                else if (args[i] == "--channel-profiles-dir") { channelProfilesDir = args[i + 1]; i++; }
+                else if (args[i] == "--channel-downloads-dir") { channelDownloadsDir = args[i + 1]; i++; }
             }
 
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
 
-            HostForm form = new HostForm(parentHwnd, dataDir, tempDownloadDir, downloadsDir, stdoutWriter);
+            HostForm form = new HostForm(parentHwnd, dataDir, tempDownloadDir, downloadsDir, channelProfilesDir, channelDownloadsDir, stdoutWriter);
 
             // Force handle creation immediately so ready event fires and BeginInvoke works.
             IntPtr _ = form.Handle;

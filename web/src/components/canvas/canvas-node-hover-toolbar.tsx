@@ -1,7 +1,7 @@
 import { useAddImagesToHarness } from "@/services/api/deepseek-harness";
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { App, Modal, Popover, Segmented, Tooltip } from "antd";
-import { ArrowRight, Check, Palette, Scan, Download, FolderPlus, Image as ImageIcon, Info, MessageSquare, Minus, Music2, Plus, RefreshCw, Settings2, Trash2, Ungroup, Upload, Video, Sparkles, ChevronDown } from "lucide-react";
+import { ArrowRight, Check, Palette, Scan, Download, FolderPlus, Globe, Image as ImageIcon, Info, MessageSquare, Minus, Music2, Plus, RefreshCw, Settings2, Trash2, Ungroup, Upload, Video, Sparkles, ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { canvasThemes } from "@/lib/canvas-theme";
@@ -46,6 +46,7 @@ type CanvasNodeHoverToolbarProps = {
     onUngroup?: (node: CanvasNodeData) => void;
     onBatchDownload?: (node: CanvasNodeData) => void;
     onContinueVideo?: (node: CanvasNodeData) => void;
+    onUploadToChannelWeb?: (node: CanvasNodeData) => void;
     batchDownloading?: boolean;
     extraTools?: CanvasNodeToolbarItem[];
 };
@@ -93,6 +94,7 @@ export function CanvasNodeHoverToolbar({
     onUngroup,
     onBatchDownload,
     onContinueVideo,
+    onUploadToChannelWeb,
     batchDownloading = false,
     extraTools = [],
 }: CanvasNodeHoverToolbarProps) {
@@ -129,6 +131,7 @@ export function CanvasNodeHoverToolbar({
 
     const baseToolbarTools: ToolbarTool[] = [
         ...(isImage || isText || node.type === CanvasNodeType.Group ? [{ id: "addToHarness", title: "添加到 Harness", label: "添加到 Harness", icon: <img src="/icons/deepseek.svg" alt="" className="size-4" />, onClick: () => addToHarness([node.id]) }] : []),
+        ...(hasImage && onUploadToChannelWeb ? [{ id: "sendToChannelWeb", title: "仅上传图片到右侧网页渠道（不填字、不自动发送）", label: "发到右侧网页", icon: <Globe className="size-4" />, onClick: () => onUploadToChannelWeb(node) }] : []),
         { id: "info", title: t("canvas.nodeToolbar.infoTitle"), label: t("canvas.nodeToolbar.info"), icon: <Info className="size-4" />, onClick: () => onInfo(node) },
         ...(node.type === CanvasNodeType.Group && onUngroup ? [{ id: "ungroup", title: t("canvas.nodeToolbar.ungroupTitle"), label: t("canvas.nodeToolbar.ungroup"), icon: <Ungroup className="size-4" />, onClick: () => onUngroup(node) }] : []),
         ...(node.type === CanvasNodeType.Group && onBatchDownload ? [{ id: "batchDownload", title: "批量下载图片（选择目录）", label: batchDownloading ? "打包中…" : "批量下载", icon: <Download className="size-4" />, onClick: () => onBatchDownload(node), disabled: batchDownloading }] : []),
@@ -155,14 +158,14 @@ export function CanvasNodeHoverToolbar({
     const toolbarTools = hasImage ? [
         ...pinnedTools,
         { id: "extract", title: "提取选区", label: "提取选区", icon: <Scan className="size-4" />, onClick: () => onExtractSelection(node) },
-        ...baseToolbarTools.filter((tool) => tool.id === "addToHarness"),
+        ...baseToolbarTools.filter((tool) => tool.id === "addToHarness" || tool.id === "sendToChannelWeb"),
         ...extraTools,
         ...[...baseToolbarTools, ...nodeToolbarTools].filter((tool) => ["delete", "saveAsset", "download"].includes(tool.id)),
     ] : [...baseToolbarTools, ...nodeToolbarTools, ...extraTools];
     // 单行三段：图片编辑 / AI 协同 / 资产操作；调色、人像质感、表情调节三个低频滤镜收进「调色与人像」子菜单。
     const imageEditIds = ["paint", "crop", "split", "extract"];
     const refineIds = ["color", "portrait", "expression"];
-    const aiIds = ["addToHarness"];
+    const aiIds = ["addToHarness", "sendToChannelWeb"];
     const imageEditTools = toolbarTools.filter((tool) => imageEditIds.includes(tool.id));
     const refineTools = toolbarTools.filter((tool) => refineIds.includes(tool.id));
     const aiTools = toolbarTools.filter((tool) => aiIds.includes(tool.id));

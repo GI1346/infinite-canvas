@@ -122,6 +122,7 @@ export function InfiniteCanvas({ containerRef, viewport, tool = "pan", onViewpor
             event.stopImmediatePropagation(); // Stop native button activation and other global shortcut listeners, including repeats/keyup.
         };
         const handleKeyDown = (event: KeyboardEvent) => {
+            if (!containerRef.current || containerRef.current.offsetParent === null) return;
             setCutReady(event.ctrlKey && event.altKey);
             setMarqueeReady((event.ctrlKey || event.metaKey) && !event.altKey && !spaceRef.current);
             if (event.code !== "Space" || event.isComposing || event.ctrlKey || event.metaKey || event.altKey || (!spaceRef.current && !isCanvasKeyTarget(event.target))) return;
