@@ -85,6 +85,7 @@ export function ChannelWebviewDock({ onBatchAssetsReceived }: ChannelWebviewDock
     const setDockOpen = useChannelCanvasStore((state) => state.setDockOpen);
     const setDockWidth = useChannelCanvasStore((state) => state.setDockWidth);
     const setActiveSite = useChannelCanvasStore((state) => state.setActiveSite);
+    const selectProfileForSite = useChannelCanvasStore((state) => state.selectProfileForSite);
     const setProfileHealth = useChannelCanvasStore((state) => state.setProfileHealth);
 
     const webviewHostRef = useRef<HTMLDivElement>(null);
@@ -105,9 +106,10 @@ export function ChannelWebviewDock({ onBatchAssetsReceived }: ChannelWebviewDock
     const bridgeReady = Boolean(bridge);
     const siteInfo = CHANNEL_SITES[activeSite];
     const activeProfileId = activeProfileBySite[activeSite];
+    const siteProfiles = profiles.filter((p) => p.site === activeSite);
     const activeProfile =
-        profiles.find((p) => p.profileId === activeProfileId && p.site === activeSite) ||
-        profiles.find((p) => p.site === activeSite);
+        siteProfiles.find((p) => p.profileId === activeProfileId) ||
+        siteProfiles[0];
     const resolvedProfileId = activeProfile?.profileId ?? "";
     const healthMeta = HEALTH_META[activeProfile?.health ?? "unknown"];
 
@@ -392,7 +394,28 @@ export function ChannelWebviewDock({ onBatchAssetsReceived }: ChannelWebviewDock
                     style={{ borderColor: theme.node.stroke }}
                 >
                     <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate font-medium">{activeProfile.label}</span>
+                        {siteProfiles.length > 1 ? (
+                            <select
+                                data-canvas-shortcuts-ignore
+                                aria-label="切换账号槽位"
+                                value={activeProfile.profileId}
+                                onChange={(e) => selectProfileForSite(activeSite, e.target.value)}
+                                className="h-6 max-w-[140px] truncate rounded-md border px-1.5 text-[11px] font-medium outline-none"
+                                style={{
+                                    borderColor: theme.node.stroke,
+                                    background: colorTheme === "dark" ? "#1e2127" : "#ffffff",
+                                    color: theme.node.text,
+                                }}
+                            >
+                                {siteProfiles.map((slot) => (
+                                    <option key={slot.profileId} value={slot.profileId}>
+                                        {slot.label}
+                                    </option>
+                                ))}
+                            </select>
+                        ) : (
+                            <span className="truncate font-medium">{activeProfile.label}</span>
+                        )}
                         <button
                             type="button"
                             onClick={() => void handleCheckHealth()}

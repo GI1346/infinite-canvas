@@ -1,65 +1,124 @@
 import { useState } from "react";
-import { App, Button, Switch, Tooltip } from "antd";
+import { useNavigate } from "react-router-dom";
+import { App, Button } from "antd";
 import { BookmarkPlus, ExternalLink, Globe, LoaderCircle, Plus, RefreshCw, Search, Trash2 } from "lucide-react";
 
 import { canvasGlass, canvasThemes } from "@/lib/canvas-theme";
+import { CHANNEL_SITES } from "@/lib/channel-canvas/model-catalog";
+import { resolveBrowserInputUrl, SEARCH_ENGINES } from "@/services/web-channels/catalog";
+import { useCanvasStore } from "@/stores/canvas/use-canvas-store";
 import {
-    isDesktopBrowserAvailable,
-    probeSiteLogin,
-    syncAllWebSiteCookieStates,
-} from "@/services/web-channels/bridge";
-import {
-    resolveBrowserInputUrl,
-    SEARCH_ENGINES,
-    WEB_SITES,
-    webCapabilityLabel,
-} from "@/services/web-channels/catalog";
-import type { WebSiteId } from "@/services/web-channels/types";
+    getDesktopChannelBridge,
+    useChannelCanvasStore,
+} from "@/stores/use-channel-canvas-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import {
-    getActiveAccount,
-    isWebSiteLoggedIn,
-    useWebChannelStore,
-    WEB_ACCOUNT_STATUS_LABEL,
-} from "@/stores/use-web-channel-store";
+import { useWebChannelStore } from "@/stores/use-web-channel-store";
+import type { ChannelSiteId, SessionHealthStatus } from "@/types/channel-canvas";
+
+interface FixedChannelSiteCard {
+    id: ChannelSiteId;
+    name: string;
+    domain: string;
+    url: string;
+    icon?: string;
+    invertInDark?: boolean;
+    capabilities: string[];
+}
+
+const FIXED_CHANNEL_SITES: readonly FixedChannelSiteCard[] = [
+    {
+        id: "gemini",
+        name: "Gemini",
+        domain: "gemini.google.com",
+        url: CHANNEL_SITES.gemini.url,
+        icon: "/icons/gemini.svg",
+        capabilities: ["对话", "图片", "GIF", "视频", "音频"],
+    },
+    {
+        id: "flow",
+        name: "Google Flow",
+        domain: "flow.google.com",
+        url: CHANNEL_SITES.flow.url,
+        icon: "/icons/flow.svg",
+        capabilities: ["图片", "视频"],
+    },
+    {
+        id: "doubao",
+        name: "豆包",
+        domain: "www.doubao.com",
+        url: CHANNEL_SITES.doubao.url,
+        icon: "/icons/doubao.svg",
+        capabilities: ["对话", "图片", "视频"],
+    },
+    {
+        id: "libtv",
+        name: "LibTV",
+        domain: "www.liblib.tv/LibTV",
+        url: CHANNEL_SITES.libtv.url,
+        capabilities: ["图片", "视频"],
+    },
+];
+
+const HEALTH_LABEL: Record<SessionHealthStatus, string> = {
+    unknown: "未检测",
+    logged_in: "已登录",
+    login_required: "未登录",
+    proxy_error: "代理异常",
+};
 
 export default function WebChannelsPage() {
+    const navigate = useNavigate();
     const { message } = App.useApp();
     const colorTheme = useThemeStore((state) => state.theme);
     const theme = canvasThemes[colorTheme];
     const dark = colorTheme === "dark";
 
-    const sites = useWebChannelStore((state) => state.sites);
-    const tabs = useWebChannelStore((state) => state.tabs);
+    const profiles = useChannelCanvasStore((state) => state.profiles);
+    const activeProfileBySite = useChannelCanvasStore((state) => state.activeProfileBySite);
+    const setActiveSite = useChannelCanvasStore((state) => state.setActiveSite);
+    const setDockOpen = useChannelCanvasStore((state) => state.setDockOpen);
+    const selectProfileForSite = useChannelCanvasStore((state) => state.selectProfileForSite);
+    const addProfileSlot = useChannelCanvasStore((state) => state.addProfileSlot);
+    const setProfileHealth = useChannelCanvasStore((state) => state.setProfileHealth);
+
     const searchEngine = useWebChannelStore((state) => state.searchEngine);
     const customBookmarks = useWebChannelStore((state) => state.customBookmarks);
-    const setSiteEnabled = useWebChannelStore((state) => state.setSiteEnabled);
-    const setSiteAutoNewChat = useWebChannelStore((state) => state.setSiteAutoNewChat);
-    const setSiteAutoRotate = useWebChannelStore((state) => state.setSiteAutoRotate);
-    const addSiteAccount = useWebChannelStore((state) => state.addSiteAccount);
-    const setActiveProfile = useWebChannelStore((state) => state.setActiveProfile);
     const setSearchEngine = useWebChannelStore((state) => state.setSearchEngine);
     const addCustomBookmark = useWebChannelStore((state) => state.addCustomBookmark);
     const removeCustomBookmark = useWebChannelStore((state) => state.removeCustomBookmark);
-    const openBrowser = useWebChannelStore((state) => state.openBrowser);
     const openBrowserUrl = useWebChannelStore((state) => state.openBrowserUrl);
 
     const [searchInput, setSearchInput] = useState("");
-    const [checkingSite, setCheckingSite] = useState<WebSiteId | null>(null);
+    const [checkingSite, setCheckingSite] = useState<ChannelSiteId | null>(null);
     const [probingAll, setProbingAll] = useState(false);
     const [addingBookmark, setAddingBookmark] = useState(false);
     const [bmTitle, setBmTitle] = useState("");
     const [bmUrl, setBmUrl] = useState("");
 
-    const desktopAvailable = isDesktopBrowserAvailable();
-    const loggedInCount = WEB_SITES.filter((site) => isWebSiteLoggedIn(site.id, sites)).length;
+    const bridge = getDesktopChannelBridge();
     const surface = canvasGlass(theme);
 
-    const handleOpenSite = (siteId?: WebSiteId, profileKey?: string) => {
-        if (!desktopAvailable) {
-            message.info("内置保活浏览器窗口已展开（完整网页加载需在 Electron 桌面端运行）");
-        }
-        openBrowser(siteId, profileKey);
+    const getActiveProfile = (siteId: ChannelSiteId) => {
+        const activeId = activeProfileBySite[siteId];
+        return (
+            profiles.find((p) => p.site === siteId && p.profileId === activeId) ||
+            profiles.find((p) => p.site === siteId)
+        );
+    };
+
+    const loggedInCount = FIXED_CHANNEL_SITES.filter(
+        (site) => getActiveProfile(site.id)?.health === "logged_in",
+    ).length;
+
+    const handleOpenInCanvasDock = (siteId: ChannelSiteId, profileId?: string) => {
+        if (profileId) selectProfileForSite(siteId, profileId);
+        setActiveSite(siteId);
+        setDockOpen(true);
+
+        const canvasState = useCanvasStore.getState();
+        const latestProject = canvasState.projects[0];
+        const targetProjectId = latestProject?.id || canvasState.createProject();
+        navigate(`/canvas/${encodeURIComponent(targetProjectId)}`);
     };
 
     const handleSearchSubmit = (event: React.FormEvent) => {
@@ -69,35 +128,47 @@ export default function WebChannelsPage() {
         openBrowserUrl(url, searchInput.trim());
     };
 
-    const handleProbe = async (siteId: WebSiteId, siteName: string) => {
-        if (!desktopAvailable) {
-            message.warning("仅在桌面端支持实时检测登录状态");
+    const handleProbe = async (siteId: ChannelSiteId, siteName: string) => {
+        const profile = getActiveProfile(siteId);
+        if (!profile) return;
+        if (!bridge) {
+            message.warning("仅在桌面端支持实时检测持久化登录状态");
             return;
         }
         setCheckingSite(siteId);
         try {
-            const res = await probeSiteLogin(siteId);
-            if (res.status === "logged-in") {
+            const res = await bridge.checkHealth({ site: siteId, profileId: profile.profileId });
+            setProfileHealth(profile.profileId, res.health);
+            if (res.health === "logged_in") {
                 message.success(`${siteName} 登录有效`);
-            } else if (res.status === "needs-verify") {
-                message.warning(res.detail || `${siteName} 需要先完成安全验证`);
+            } else if (res.health === "proxy_error") {
+                message.warning(`${siteName} 代理连接异常，请检查网络或代理设置`);
             } else {
-                message.info(`${siteName} 尚未登录，点击「去登录」在浏览器中登录`);
+                message.info(`${siteName} 尚未登录，点击「打开」在右侧网页渠道中登录`);
             }
+        } catch {
+            message.error(`检测 ${siteName} 登录状态失败`);
         } finally {
             setCheckingSite(null);
         }
     };
 
     const handleProbeAll = async () => {
-        if (!desktopAvailable) {
+        if (!bridge) {
             message.warning("仅在桌面端支持检测 Cookie 登录态");
             return;
         }
         setProbingAll(true);
         try {
-            await syncAllWebSiteCookieStates();
-            message.success("已刷新 7 个网页渠道登录状态");
+            for (const site of FIXED_CHANNEL_SITES) {
+                const profile = getActiveProfile(site.id);
+                if (!profile) continue;
+                try {
+                    const res = await bridge.checkHealth({ site: site.id, profileId: profile.profileId });
+                    setProfileHealth(profile.profileId, res.health);
+                } catch {}
+            }
+            message.success("已刷新 4 个网页渠道登录状态");
         } finally {
             setProbingAll(false);
         }
@@ -130,16 +201,11 @@ export default function WebChannelsPage() {
                                 }}
                             >
                                 <span className="size-1.5 rounded-full bg-current" />
-                                已登录 {loggedInCount} / {WEB_SITES.length}
+                                已登录 {loggedInCount} / {FIXED_CHANNEL_SITES.length}
                             </span>
-                            {tabs.length > 0 && (
-                                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-0.5 text-xs font-medium text-emerald-600 dark:text-emerald-400">
-                                    后台保活 {tabs.length} 个标签页
-                                </span>
-                            )}
                         </div>
                         <p className="mt-2 text-sm text-muted-foreground">
-                            固定 7 大 AI 网页端账号入口与自由检索工作台。登录一次独立持久保存、切出窗口自动后台保活，画布中可直接选用并把结果回传到节点。
+                            统一管理 4 大持久化网页渠道账号与自由检索工作台，与画布右侧「网页渠道」侧栏共用同一套独立持久登录态。
                         </p>
                     </div>
 
@@ -154,9 +220,9 @@ export default function WebChannelsPage() {
                         <Button
                             type="primary"
                             icon={<Globe className="size-4" />}
-                            onClick={() => handleOpenSite()}
+                            onClick={() => handleOpenInCanvasDock("gemini")}
                         >
-                            打开内置浏览器
+                            前往画布打开网页渠道
                         </Button>
                     </div>
                 </header>
@@ -214,22 +280,22 @@ export default function WebChannelsPage() {
                     </form>
                 </section>
 
-                {/* 7 Fixed AI Web Channels */}
+                {/* 4 Fixed AI Web Channels */}
                 <section className="space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                        <h2 className="text-sm font-semibold">固定网页渠道（{WEB_SITES.length} 站）</h2>
+                        <h2 className="text-sm font-semibold">固定网页渠道 (4 站)</h2>
                         <span className="text-xs text-muted-foreground">
-                            进入任意画布后，点击顶栏「浏览器」同样内置这 7 站并延续同一套登录态
+                            进入任意画布后，点击顶栏「网页渠道」将在右侧打开这 4 站并延续同一套登录态
                         </span>
                     </div>
 
-                    <div className="grid gap-3.5 md:grid-cols-2 xl:grid-cols-3">
-                        {WEB_SITES.map((site) => {
-                            const siteState = sites[site.id];
-                            const acc = getActiveAccount(siteState);
-                            const isLoggedIn = acc?.status === "logged-in";
-                            const needsVerify = acc?.status === "needs-verify";
-                            const isAlive = tabs.some((tab) => tab.siteId === site.id);
+                    <div className="grid gap-3.5 md:grid-cols-2">
+                        {FIXED_CHANNEL_SITES.map((site) => {
+                            const siteProfiles = profiles.filter((p) => p.site === site.id);
+                            const activeProfile = getActiveProfile(site.id);
+                            const health = activeProfile?.health ?? "unknown";
+                            const isLoggedIn = health === "logged_in";
+                            const isError = health === "proxy_error";
                             const checking = checkingSite === site.id;
 
                             return (
@@ -251,11 +317,17 @@ export default function WebChannelsPage() {
                                                         background: dark ? "rgba(255,255,255,0.04)" : "rgba(0,0,0,0.03)",
                                                     }}
                                                 >
-                                                    <img
-                                                        src={site.icon}
-                                                        alt={site.name}
-                                                        className={`size-6 ${site.invertInDark ? "dark:invert" : ""}`}
-                                                    />
+                                                    {site.icon ? (
+                                                        <img
+                                                            src={site.icon}
+                                                            alt={site.name}
+                                                            className={`size-6 ${site.invertInDark ? "dark:invert" : ""}`}
+                                                        />
+                                                    ) : (
+                                                        <span className="text-sm font-bold" style={{ color: theme.accent.base }}>
+                                                            LT
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <div className="min-w-0">
                                                     <div className="flex flex-wrap items-center gap-1.5">
@@ -264,8 +336,8 @@ export default function WebChannelsPage() {
                                                             className={`size-2 rounded-full ${
                                                                 isLoggedIn
                                                                     ? "bg-emerald-500"
-                                                                    : needsVerify
-                                                                      ? "bg-amber-500"
+                                                                    : isError
+                                                                      ? "bg-red-500"
                                                                       : "bg-stone-400/60"
                                                             }`}
                                                         />
@@ -276,12 +348,17 @@ export default function WebChannelsPage() {
                                                 </div>
                                             </div>
 
-                                            <Switch
-                                                size="small"
-                                                aria-label={`启用 ${site.name}`}
-                                                checked={Boolean(siteState?.enabled)}
-                                                onChange={(checked) => setSiteEnabled(site.id, checked)}
-                                            />
+                                            <span
+                                                className={`shrink-0 rounded-md px-2 py-0.5 text-[11px] font-medium ${
+                                                    isLoggedIn
+                                                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                                                        : isError
+                                                          ? "bg-red-500/12 text-red-600 dark:text-red-400"
+                                                          : "bg-black/5 text-muted-foreground dark:bg-white/8"
+                                                }`}
+                                            >
+                                                {HEALTH_LABEL[health]}
+                                            </span>
                                         </div>
 
                                         <div className="mt-3 flex flex-wrap items-center gap-1.5">
@@ -290,118 +367,75 @@ export default function WebChannelsPage() {
                                                     key={cap}
                                                     className="rounded-md bg-black/5 px-2 py-0.5 text-[11px] font-medium opacity-80 dark:bg-white/10"
                                                 >
-                                                    {webCapabilityLabel(cap)}
+                                                    {cap}
                                                 </span>
                                             ))}
-                                            <span
-                                                className={`rounded-md px-2 py-0.5 text-[11px] font-medium ${
-                                                    isLoggedIn
-                                                        ? "bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
-                                                        : needsVerify
-                                                          ? "bg-amber-500/12 text-amber-600 dark:text-amber-400"
-                                                          : "bg-black/5 text-muted-foreground dark:bg-white/8"
-                                                }`}
-                                            >
-                                                {acc?.accountHint
-                                                    ? `${WEB_ACCOUNT_STATUS_LABEL[acc.status]} · ${acc.accountHint}`
-                                                    : WEB_ACCOUNT_STATUS_LABEL[acc?.status || "unknown"]}
-                                            </span>
-                                            {isAlive && (
-                                                <span className="rounded-md bg-emerald-500/12 px-2 py-0.5 text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
-                                                    保活中
-                                                </span>
-                                            )}
                                         </div>
 
-                                        {(siteState?.accounts.length || 0) > 0 && (
-                                            <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                                                {siteState.accounts.map((item) => {
-                                                    const activeAcc = item.profileKey === siteState.activeProfileKey;
-                                                    return (
-                                                        <button
-                                                            key={item.profileKey}
-                                                            type="button"
-                                                            onClick={() => setActiveProfile(site.id, item.profileKey)}
-                                                            className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition"
-                                                            style={{
-                                                                borderColor: activeAcc ? theme.accent.base : theme.node.stroke,
-                                                                background: activeAcc ? theme.accent.soft : "transparent",
-                                                                color: activeAcc ? theme.accent.base : theme.node.muted,
-                                                            }}
-                                                        >
-                                                            <span
-                                                                className={`size-1.5 rounded-full ${
-                                                                    item.status === "logged-in"
-                                                                        ? "bg-emerald-500"
-                                                                        : item.status === "logged-out" ||
-                                                                            item.status === "needs-verify" ||
-                                                                            item.status === "quota"
-                                                                          ? "bg-amber-500"
-                                                                          : "bg-stone-400/60"
-                                                                }`}
-                                                            />
-                                                            <span>{item.accountHint || item.label}</span>
-                                                        </button>
-                                                    );
-                                                })}
-                                                <button
-                                                    type="button"
-                                                    onClick={() => {
-                                                        const created = addSiteAccount(site.id);
-                                                        handleOpenSite(site.id, created.profileKey);
-                                                    }}
-                                                    className="inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 text-[11px] opacity-75 transition hover:opacity-100"
-                                                    style={{ borderColor: theme.node.stroke }}
-                                                >
-                                                    <Plus className="size-3" />
-                                                    添加账号
-                                                </button>
-                                            </div>
-                                        )}
+                                        {/* 多账号槽位切换 + 添加账号（与画布右侧网页渠道共用持久 Profile） */}
+                                        <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                                            {siteProfiles.map((slot) => {
+                                                const isActiveSlot = slot.profileId === activeProfile?.profileId;
+                                                return (
+                                                    <button
+                                                        key={slot.profileId}
+                                                        type="button"
+                                                        onClick={() => selectProfileForSite(site.id, slot.profileId)}
+                                                        className="inline-flex items-center gap-1 rounded-lg border px-2 py-0.5 text-[11px] transition outline-none"
+                                                        style={{
+                                                            borderColor: isActiveSlot ? theme.accent.base : theme.node.stroke,
+                                                            background: isActiveSlot ? theme.accent.soft : "transparent",
+                                                            color: isActiveSlot ? theme.accent.base : theme.node.muted,
+                                                        }}
+                                                    >
+                                                        <span
+                                                            className={`size-1.5 rounded-full ${
+                                                                slot.health === "logged_in"
+                                                                    ? "bg-emerald-500"
+                                                                    : slot.health === "proxy_error"
+                                                                      ? "bg-red-500"
+                                                                      : "bg-stone-400/60"
+                                                            }`}
+                                                        />
+                                                        <span>{slot.label}</span>
+                                                    </button>
+                                                );
+                                            })}
+                                            <button
+                                                type="button"
+                                                onClick={() => {
+                                                    const created = addProfileSlot(site.id);
+                                                    handleOpenInCanvasDock(site.id, created.profileId);
+                                                }}
+                                                className="inline-flex items-center gap-0.5 rounded-lg border border-dashed px-2 py-0.5 text-[11px] opacity-75 transition hover:opacity-100"
+                                                style={{ borderColor: theme.node.stroke }}
+                                            >
+                                                <Plus className="size-3" />
+                                                添加账号
+                                            </button>
+                                        </div>
                                     </div>
 
-                                    <div className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t pt-3" style={{ borderColor: theme.node.stroke }}>
-                                        <div className="flex flex-wrap items-center gap-3">
-                                            <Tooltip title="关闭时按天复用会话；开启后每次画布任务强制新建对话">
-                                                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                                                    <Switch
-                                                        size="small"
-                                                        checked={Boolean(siteState?.autoNewChat)}
-                                                        onChange={(checked) => setSiteAutoNewChat(site.id, checked)}
-                                                    />
-                                                    <span>新对话</span>
-                                                </label>
-                                            </Tooltip>
-                                            <Tooltip title="额度用完或需验证时自动轮换下一个已登录账号重试">
-                                                <label className="flex cursor-pointer items-center gap-1.5 text-xs text-muted-foreground">
-                                                    <Switch
-                                                        size="small"
-                                                        checked={Boolean(siteState?.autoRotate)}
-                                                        onChange={(checked) => setSiteAutoRotate(site.id, checked)}
-                                                    />
-                                                    <span>自动换号</span>
-                                                </label>
-                                            </Tooltip>
-                                        </div>
-
-                                        <div className="flex items-center gap-1.5">
-                                            <Button
-                                                size="small"
-                                                icon={checking ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
-                                                disabled={checking}
-                                                onClick={() => void handleProbe(site.id, site.name)}
-                                            >
-                                                检测
-                                            </Button>
-                                            <Button
-                                                size="small"
-                                                type={isLoggedIn ? "default" : "primary"}
-                                                icon={<ExternalLink className="size-3.5" />}
-                                                onClick={() => handleOpenSite(site.id, acc?.profileKey)}
-                                            >
-                                                {isLoggedIn ? "打开" : "去登录"}
-                                            </Button>
-                                        </div>
+                                    <div
+                                        className="mt-4 flex items-center justify-end gap-1.5 border-t pt-3"
+                                        style={{ borderColor: theme.node.stroke }}
+                                    >
+                                        <Button
+                                            size="small"
+                                            icon={checking ? <LoaderCircle className="size-3.5 animate-spin" /> : <RefreshCw className="size-3.5" />}
+                                            disabled={checking}
+                                            onClick={() => void handleProbe(site.id, site.name)}
+                                        >
+                                            检测
+                                        </Button>
+                                        <Button
+                                            size="small"
+                                            type={isLoggedIn ? "default" : "primary"}
+                                            icon={<ExternalLink className="size-3.5" />}
+                                            onClick={() => handleOpenInCanvasDock(site.id, activeProfile?.profileId)}
+                                        >
+                                            打开
+                                        </Button>
                                     </div>
                                 </div>
                             );

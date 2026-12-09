@@ -95,6 +95,8 @@ export interface ChannelCanvasStoreState {
     setDockWidth: (width: number) => void;
     setActiveSite: (site: ChannelSiteId) => void;
     getActiveProfileForSite: (site: ChannelSiteId) => ChannelProfileSlot;
+    selectProfileForSite: (site: ChannelSiteId, profileId: string) => void;
+    addProfileSlot: (site: ChannelSiteId) => ChannelProfileSlot;
     setProfileTier: (profileId: string, tier: AccountTier) => void;
     setProfileHealth: (profileId: string, health: SessionHealthStatus) => void;
 }
@@ -149,6 +151,40 @@ export const useChannelCanvasStore = create<ChannelCanvasStoreState>((set, get) 
             state.profiles.find((p) => p.site === site) ||
             DEFAULT_PROFILES.find((p) => p.site === site)!
         );
+    },
+
+    selectProfileForSite: (site, profileId) => {
+        const exists = get().profiles.some((p) => p.site === site && p.profileId === profileId);
+        if (!exists) return;
+        set((state) => ({
+            activeProfileBySite: {
+                ...state.activeProfileBySite,
+                [site]: profileId,
+            },
+        }));
+        schedulePersist(get());
+    },
+
+    addProfileSlot: (site) => {
+        const existing = get().profiles.filter((p) => p.site === site);
+        const nextIndex = existing.length + 1;
+        const siteLabel = CHANNEL_SITES[site]?.label ?? site;
+        const created: ChannelProfileSlot = {
+            profileId: `profile_${site}_${Date.now().toString(36)}`,
+            site,
+            label: `${siteLabel} 账号 ${nextIndex}`,
+            tier: "free",
+            health: "unknown",
+        };
+        set((state) => ({
+            profiles: [...state.profiles, created],
+            activeProfileBySite: {
+                ...state.activeProfileBySite,
+                [site]: created.profileId,
+            },
+        }));
+        schedulePersist(get());
+        return created;
     },
 
     setProfileTier: (profileId, tier) => {

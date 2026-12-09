@@ -1,20 +1,12 @@
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { Check, ChevronDown, ChevronRight, Cpu, Globe, Search, Settings2 } from "lucide-react";
+import { Check, ChevronDown, ChevronRight, Cpu, Search, Settings2 } from "lucide-react";
 import { DropdownMenu, Popover } from "radix-ui";
 import { useTranslation } from "react-i18next";
 
 import i18n from "@/i18n";
 import { cn } from "@/lib/utils";
 import { canvasThemes } from "@/lib/canvas-theme";
-import {
-    decodeWebChannelModel,
-    getWebModelMeta,
-    getWebModelsBySite,
-    getWebSiteMeta,
-    getWebSitesByCapability,
-    isWebChannelModel,
-} from "@/services/web-channels/catalog";
-import type { WebSiteId } from "@/services/web-channels/types";
+import { isWebChannelModel } from "@/services/web-channels/catalog";
 import {
     decodeChannelModel,
     modelOptionDisplayName,
@@ -26,12 +18,6 @@ import {
     type ModelCapability,
 } from "@/stores/use-config-store";
 import { useThemeStore } from "@/stores/use-theme-store";
-import {
-    getActiveAccount,
-    isWebSiteLoggedIn,
-    selectDefaultAccountForSite,
-    useWebChannelStore,
-} from "@/stores/use-web-channel-store";
 
 const modelMenuMotion =
     "origin-(--radix-popover-content-transform-origin) motion-safe:duration-150 motion-safe:ease-out motion-safe:data-[state=open]:animate-in motion-safe:data-[state=open]:fade-in-0 motion-safe:data-[state=open]:zoom-in-98 motion-safe:data-[state=closed]:animate-out motion-safe:data-[state=closed]:fade-out-0 motion-safe:data-[state=closed]:duration-100 data-[state=closed]:pointer-events-none";
@@ -52,11 +38,11 @@ type ModelPickerProps = {
     menuZoom?: number;
     disabled?: boolean;
     ariaLabel?: string;
-    /** Optional override: hide web channels (e.g. API-only contexts). */
+    /** Kept for backward compatibility; node model pickers now strictly list API relays only. */
     includeWeb?: boolean;
 };
 
-type LeftSourceKey = { kind: "api"; channelId: string } | { kind: "web"; siteId: WebSiteId };
+type LeftSourceKey = { kind: "all" } | { kind: "channel"; channelId: string };
 
 /** Match the rendered scale of the fixed-size canvas panel for parameter popovers. */
 export function useCanvasMenuZoom(open: boolean) {
@@ -94,21 +80,17 @@ export function ModelPicker({
     menuZoom: fixedMenuZoom,
     disabled = false,
     ariaLabel = "选择生成模型",
-    includeWeb,
 }: ModelPickerProps) {
     const { t } = useTranslation();
     const pickerId = useId();
     const [open, setOpen] = useState(false);
     const [query, setQuery] = useState("");
-    const [selectedSource, setSelectedSource] = useState<LeftSourceKey | null>(null);
+    const [apiExpanded, setApiExpanded] = useState(true);
+    const [selectedSource, setSelectedSource] = useState<LeftSourceKey>({ kind: "all" });
     const menuZoom = fixedMenuZoom ?? 1;
     const colorTheme = useThemeStore((state) => state.theme);
     const theme = canvasThemes[colorTheme];
-    const webSitesState = useWebChannelStore((state) => state.sites);
-    const openBrowser = useWebChannelStore((state) => state.openBrowser);
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
-
-    const allowWeb = includeWeb ?? groupByChannel !== true;
 
     const apiOptions = useMemo(
         () =>
@@ -117,7 +99,7 @@ export function ModelPicker({
                     [
                         ...(config.channelMode === "local" && !capability && value && !isWebChannelModel(value) ? [value] : []),
                         ...selectableModelsByCapability(config, capability, { includeWeb: false }),
-                    ].filter((model): model is string => Boolean(model)),
+                    ].filter((model): model is string => Boolean(model) && !isWebChannelModel(model)),
                 ),
             ),
         [capability, config, value],
@@ -135,47 +117,41 @@ export function ModelPicker({
         [apiOptions, config.channels],
     );
 
-    const capabilityWebSites = useMemo(
-        () => (allowWeb ? getWebSitesByCapability(capability) : []),
-        [allowWeb, capability],
-    );
-
-    const loggedInWebSites = useMemo(
-        () => capabilityWebSites.filter((site) => isWebSiteLoggedIn(site.id, webSitesState)),
-        [capabilityWebSites, webSitesState],
+    const totalApiModels = useMemo(
+        () => apiChannels.reduce((sum, ch) => sum + ch.models.length, 0),
+        [apiChannels],
     );
 
     const current = value || "";
     const pickerPlaceholder = placeholder || t("settingsPanels.model.select");
 
-    const resolveInitialSource = (): LeftSourceKey | null => {
-        if (isWebChannelModel(current) && allowWeb) {
-            const decoded = decodeWebChannelModel(current);
-            if (decoded && isWebSiteLoggedIn(decoded.siteId, webSitesState)) {
-                return { kind: "web", siteId: decoded.siteId };
-            }
+    const currentDecoded = !isWebChannelModel(current) ? decodeChannelModel(current) : null;
+    const currentChannelIndex = currentDecoded
+        ? config.channels.findIndex((ch) => ch.id === currentDecoded.channelId)
+        : -1;
+    const currentChannel = currentChannelIndex >= 0 ? config.channels[currentChannelIndex] : null;
+    const currentDisplayName = current ? modelOptionDisplayName(config, current) : "";
+    const triggerTooltip = current
+        ? currentChannel
+            ? `${currentChannel.name} · ${currentDisplayName}`
+            : modelOptionLabel(config, current)
+        : pickerPlaceholder;
+
+    const resolveInitialSource = (): LeftSourceKey => {
+        if (currentDecoded && apiChannels.some((c) => c.id === currentDecoded.channelId)) {
+            return { kind: "channel", channelId: currentDecoded.channelId };
         }
-        const decodedApi = decodeChannelModel(current);
-        if (decodedApi && apiChannels.some((c) => c.id === decodedApi.channelId)) {
-            return { kind: "api", channelId: decodedApi.channelId };
-        }
-        if (apiChannels.length > 0) {
-            return { kind: "api", channelId: apiChannels[0].id };
-        }
-        if (loggedInWebSites.length > 0) {
-            return { kind: "web", siteId: loggedInWebSites[0].id };
-        }
-        return null;
+        return { kind: "all" };
     };
 
     const changeOpen = (nextOpen: boolean) => {
         if (nextOpen && disabled) return;
-        // Only trigger onMissingConfig when neither API channels nor capability-matching web sites exist (e.g. audio without API).
-        if (nextOpen && !apiOptions.length && !capabilityWebSites.length && config.channelMode === "local") {
+        if (nextOpen && !apiOptions.length && config.channelMode === "local") {
             onMissingConfig?.();
         }
         if (nextOpen) {
             setQuery("");
+            setApiExpanded(true);
             setSelectedSource(resolveInitialSource());
             window.dispatchEvent(new window.CustomEvent("model-picker-open", { detail: pickerId }));
         }
@@ -192,7 +168,7 @@ export function ModelPicker({
 
     // Legacy two-level API-only dropdown preserved for Canvas Assistant (`groupByChannel={true}`).
     if (groupByChannel === true) {
-        const selectedChannel = decodeChannelModel(current)?.channelId;
+        const selectedChannel = currentDecoded?.channelId;
         const surface = { background: theme.node.panel, color: theme.node.text, borderColor: theme.node.stroke };
         const menuClass =
             "z-[1200] w-80 max-w-[calc(100vw-24px)] max-h-[min(24rem,var(--radix-dropdown-menu-content-available-height))] overflow-y-auto rounded-xl border p-1 shadow-xl outline-none";
@@ -207,17 +183,17 @@ export function ModelPicker({
                         aria-label={ariaLabel}
                         disabled={disabled}
                         className={cn(
-                            "canvas-composer-model-picker flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full border border-input bg-transparent px-3 text-sm shadow-sm",
+                            "canvas-composer-model-picker flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full border border-input bg-transparent px-3 text-sm shadow-sm outline-none focus:outline-none focus-visible:outline-none",
                             fullWidth ? "w-full" : "w-fit min-w-[9rem]",
                             className,
                         )}
-                        title={current ? modelOptionLabel(config, current) : pickerPlaceholder}
+                        title={triggerTooltip}
                         onMouseDown={(event) => event.stopPropagation()}
                         onPointerDown={(event) => event.stopPropagation()}
                     >
                         <ModelIcon model={current} />
                         <span className="min-w-0 flex-1 truncate text-left">
-                            {current ? modelOptionDisplayName(config, current) : pickerPlaceholder}
+                            {current ? currentDisplayName : pickerPlaceholder}
                         </span>
                         <ChevronDown size={14} className="shrink-0" />
                     </button>
@@ -273,7 +249,7 @@ export function ModelPicker({
                                                 data-model-id={model}
                                                 data-selected={model === current}
                                                 className={itemClass}
-                                                title={`${modelOptionLabel(config, model)} (${modelOptionName(model)})`}
+                                                title={`${channel.name} · ${modelOptionDisplayName(config, model)}`}
                                                 textValue={modelOptionDisplayName(config, model)}
                                                 style={
                                                     model === current
@@ -304,84 +280,46 @@ export function ModelPicker({
         );
     }
 
-    // Active source resolution for the two-column split picker.
-    const activeSource: LeftSourceKey | null = (() => {
-        if (selectedSource?.kind === "api" && apiChannels.some((c) => c.id === selectedSource.channelId)) {
-            return selectedSource;
-        }
-        if (selectedSource?.kind === "web" && isWebSiteLoggedIn(selectedSource.siteId, webSitesState)) {
-            return selectedSource;
-        }
-        return resolveInitialSource();
-    })();
+    // Active source resolution for the two-column API tree picker.
+    const activeSource: LeftSourceKey =
+        selectedSource.kind === "channel" && apiChannels.some((c) => c.id === selectedSource.channelId)
+            ? selectedSource
+            : { kind: "all" };
 
+    const isAllApiView = activeSource.kind === "all";
     const activeApiChannel =
-        activeSource?.kind === "api" ? apiChannels.find((c) => c.id === activeSource.channelId) || null : null;
-    const activeWebSite =
-        activeSource?.kind === "web" ? getWebSiteMeta(activeSource.siteId) || null : null;
+        activeSource.kind === "channel"
+            ? apiChannels.find((c) => c.id === activeSource.channelId) || null
+            : null;
 
     const searchLower = query.trim().toLowerCase();
     const rightItems = useMemo(() => {
-        if (activeApiChannel) {
-            return activeApiChannel.models
-                .map((modelId) => {
-                    const display = modelOptionDisplayName(config, modelId);
-                    const raw = modelOptionName(modelId);
-                    return {
-                        id: modelId,
-                        name: display,
-                        subtitle: display !== raw ? raw : activeApiChannel.name,
-                        iconKind: "api" as const,
-                        channelIndex: activeApiChannel.index,
-                        channelName: activeApiChannel.name,
-                    };
-                })
-                .filter(
-                    (item) =>
-                        !searchLower ||
-                        item.name.toLowerCase().includes(searchLower) ||
-                        item.subtitle.toLowerCase().includes(searchLower),
-                );
-        }
-        if (activeWebSite) {
-            const activeAcc =
-                selectDefaultAccountForSite(activeWebSite.id, webSitesState[activeWebSite.id]) ||
-                getActiveAccount(webSitesState[activeWebSite.id]);
-            const isMember = activeAcc?.isMember === true;
-            return getWebModelsBySite(activeWebSite.id, capability)
-                .map((m) => ({
-                    id: m.encodedId,
-                    name: m.name,
-                    subtitle: m.subtitle,
-                    badge: m.requiresUpgrade && !isMember ? (m.upgradeBadge || "需升级") : undefined,
-                    iconKind: "web" as const,
-                    siteIcon: activeWebSite.icon,
-                    invertInDark: activeWebSite.invertInDark,
-                }))
-                .filter(
-                    (item) =>
-                        !searchLower ||
-                        item.name.toLowerCase().includes(searchLower) ||
-                        item.subtitle.toLowerCase().includes(searchLower) ||
-                        item.id.toLowerCase().includes(searchLower),
-                );
-        }
-        return [];
-    }, [activeApiChannel, activeWebSite, capability, config, searchLower, webSitesState]);
+        const sourceChannels = activeApiChannel ? [activeApiChannel] : apiChannels;
+        const rows = sourceChannels.flatMap((channel) =>
+            channel.models.map((modelId) => {
+                const display = modelOptionDisplayName(config, modelId);
+                const raw = modelOptionName(modelId);
+                return {
+                    id: modelId,
+                    name: display,
+                    rawName: raw,
+                    channelId: channel.id,
+                    channelIndex: channel.index,
+                    channelName: channel.name,
+                };
+            }),
+        );
+        if (!searchLower) return rows;
+        return rows.filter((item) => {
+            if (item.name.toLowerCase().includes(searchLower)) return true;
+            if (item.rawName.toLowerCase().includes(searchLower)) return true;
+            if (isAllApiView && item.channelName.toLowerCase().includes(searchLower)) return true;
+            return false;
+        });
+    }, [activeApiChannel, apiChannels, config, isAllApiView, searchLower]);
 
-    const activeSourceTitle = activeApiChannel?.name || activeWebSite?.shortName || "模型";
     const isListStyle = groupByChannel === "list";
     const surface = { background: theme.node.panel, color: theme.node.text, borderColor: theme.node.stroke };
-
-    const currentWebDecoded = decodeWebChannelModel(current);
-    const currentWebSite = currentWebDecoded ? getWebSiteMeta(currentWebDecoded.siteId) : undefined;
-    const currentWebAcc = currentWebDecoded
-        ? selectDefaultAccountForSite(currentWebDecoded.siteId, webSitesState[currentWebDecoded.siteId]) ||
-          getActiveAccount(webSitesState[currentWebDecoded.siteId])
-        : undefined;
-    const selectedApiChannelIdx = !currentWebSite
-        ? config.channels.findIndex((channel) => channel.id === decodeChannelModel(current)?.channelId)
-        : -1;
 
     return (
         <Popover.Root open={open && !disabled} onOpenChange={changeOpen} modal={false}>
@@ -393,43 +331,37 @@ export function ModelPicker({
                     disabled={disabled}
                     className={cn(
                         isListStyle
-                            ? "canvas-composer-model-picker flex h-12 min-w-0 max-w-full items-center gap-3 rounded-2xl border px-3 text-xl shadow-sm outline-none"
-                            : "canvas-composer-model-picker flex h-8 min-w-0 max-w-full items-center gap-2 rounded-full border border-input bg-transparent px-3 text-sm font-normal shadow-sm transition-colors",
+                            ? "canvas-composer-model-picker flex h-12 min-w-0 max-w-full items-center gap-2 rounded-2xl border px-3 text-xl shadow-sm outline-none focus:outline-none focus-visible:outline-none"
+                            : "canvas-composer-model-picker flex h-8 min-w-0 max-w-full items-center gap-1.5 rounded-full border border-input bg-transparent px-3 text-sm font-normal shadow-sm outline-none transition-colors focus:outline-none focus-visible:outline-none",
                         fullWidth ? "w-full" : "w-fit min-w-[9rem]",
                         className,
                     )}
                     style={isListStyle ? surface : undefined}
-                    title={current ? modelOptionLabel(config, current) : pickerPlaceholder}
+                    title={triggerTooltip}
                     onMouseDown={(event) => event.stopPropagation()}
                     onPointerDown={(event) => event.stopPropagation()}
                 >
-                    {currentWebSite ? (
-                        <span className="relative inline-flex shrink-0 items-center justify-center">
-                            <img
-                                src={currentWebSite.icon}
-                                alt=""
-                                className={cn("size-4 shrink-0", currentWebSite.invertInDark && "dark:invert")}
-                            />
-                            <span
-                                className={cn(
-                                    "absolute -bottom-0.5 -right-0.5 size-1.5 rounded-full ring-1 ring-white dark:ring-black",
-                                    currentWebAcc?.status === "logged-in"
-                                        ? "bg-emerald-500"
-                                        : currentWebAcc?.status === "needs-verify"
-                                          ? "bg-amber-500"
-                                          : "bg-stone-400",
-                                )}
-                            />
-                        </span>
-                    ) : isListStyle && selectedApiChannelIdx >= 0 ? (
-                        <ChannelBadge name={config.channels[selectedApiChannelIdx].name} index={selectedApiChannelIdx} />
+                    {isListStyle && currentChannel ? (
+                        <ChannelBadge name={currentChannel.name} index={currentChannelIndex} compact />
                     ) : (
                         <ModelIcon model={current} />
                     )}
                     <span className="canvas-model-picker-text min-w-0 flex-1 truncate text-left font-semibold">
-                        {current ? modelOptionDisplayName(config, current) : pickerPlaceholder}
+                        {current ? currentDisplayName : pickerPlaceholder}
                     </span>
-                    <ChevronDown size={isListStyle ? 18 : 14} className="shrink-0 opacity-60" />
+                    {currentChannel && (
+                        <span
+                            data-model-relay-tag
+                            className="max-w-[72px] shrink-0 truncate rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                            style={{
+                                background: theme.accent.soft,
+                                color: theme.accent.base,
+                            }}
+                        >
+                            {currentChannel.name}
+                        </span>
+                    )}
+                    <ChevronDown size={isListStyle ? 16 : 14} className="shrink-0 opacity-60" />
                 </button>
             </Popover.Trigger>
 
@@ -440,14 +372,14 @@ export function ModelPicker({
                     data-canvas-shortcuts-ignore
                     data-channel-model-menu
                     className={cn(
-                        "z-[1200] flex w-[430px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border shadow-2xl outline-none",
+                        "z-[1200] flex w-[468px] max-w-[calc(100vw-24px)] overflow-hidden rounded-2xl border shadow-2xl outline-none focus:outline-none",
                         modelMenuMotion,
                     )}
                     style={{
                         ...surface,
                         zoom: menuZoom,
-                        height: 336,
-                        maxHeight: "min(24rem, var(--radix-popover-content-available-height))",
+                        height: 356,
+                        maxHeight: "min(356px, var(--radix-popover-content-available-height))",
                     }}
                     align="start"
                     sideOffset={8 * menuZoom}
@@ -456,174 +388,141 @@ export function ModelPicker({
                     onMouseDown={(event) => event.stopPropagation()}
                     onWheel={(event) => event.stopPropagation()}
                 >
-                    {/* Left Rail: Upper = Configured API Relays | Divider | Lower = Fixed Web Sites */}
+                    {/* 左栏（固定 168px）：API 根项 + 缩进中转站树 + 底部管理入口 */}
                     <div
-                        className="flex w-[142px] shrink-0 flex-col border-r"
+                        className="flex w-[168px] shrink-0 flex-col border-r"
                         style={{
                             borderColor: theme.node.stroke,
                             background: colorTheme === "dark" ? "rgba(255,255,255,0.02)" : "rgba(0,0,0,0.018)",
                         }}
                     >
                         <div className="thin-scrollbar min-h-0 flex-1 overflow-y-auto p-1.5">
-                            {/* Upper Section: API Relay Channels */}
-                            <div className="px-2 pb-1 pt-0.5 text-[10px] font-semibold uppercase tracking-wide opacity-45">
-                                中转站 API
-                            </div>
-                            {apiChannels.length > 0 ? (
-                                <div className="space-y-0.5">
-                                    {apiChannels.map((channel) => {
-                                        const isActive =
-                                            activeSource?.kind === "api" && activeSource.channelId === channel.id;
-                                        return (
-                                            <button
-                                                key={channel.id}
-                                                type="button"
-                                                data-source-api={channel.id}
-                                                onClick={() => {
-                                                    setSelectedSource({ kind: "api", channelId: channel.id });
-                                                    setQuery("");
-                                                }}
-                                                className={cn(
-                                                    "flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs transition",
-                                                    isActive
-                                                        ? "bg-black/[0.08] font-semibold dark:bg-white/[0.12]"
-                                                        : "opacity-80 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]",
-                                                )}
-                                                title={channel.name}
-                                            >
-                                                <span className="min-w-0 flex-1 truncate">{channel.name}</span>
-                                                <span className="shrink-0 font-mono text-[11px] opacity-55">
-                                                    {channel.models.length}
-                                                </span>
-                                            </button>
-                                        );
-                                    })}
-                                </div>
-                            ) : (
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setOpen(false);
-                                        openConfigDialog(false, "channels");
-                                    }}
-                                    className="w-full rounded-lg px-2 py-1.5 text-left text-[11px] opacity-55 transition hover:bg-black/5 hover:opacity-90 dark:hover:bg-white/8"
+                            {/* 根项：▾ API（点击显示全部；再次点击已选中的 API 折叠/展开中转站） */}
+                            <button
+                                type="button"
+                                data-source-api-root
+                                aria-expanded={apiExpanded}
+                                onClick={() => {
+                                    if (isAllApiView) {
+                                        setApiExpanded((prev) => !prev);
+                                    } else {
+                                        setSelectedSource({ kind: "all" });
+                                        setApiExpanded(true);
+                                        setQuery("");
+                                    }
+                                }}
+                                className={cn(
+                                    "flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs transition outline-none focus:outline-none focus-visible:outline-none",
+                                    isAllApiView
+                                        ? "font-semibold"
+                                        : "opacity-85 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]",
+                                )}
+                                style={
+                                    isAllApiView
+                                        ? { background: theme.accent.soft, color: theme.accent.base }
+                                        : undefined
+                                }
+                                title="显示全部中转站模型（再次点击可折叠/展开中转站）"
+                            >
+                                <span className="flex min-w-0 flex-1 items-center gap-1">
+                                    {apiExpanded ? (
+                                        <ChevronDown className="size-3.5 shrink-0 opacity-75" />
+                                    ) : (
+                                        <ChevronRight className="size-3.5 shrink-0 opacity-75" />
+                                    )}
+                                    <span className="truncate">API</span>
+                                </span>
+                                <span className="shrink-0 font-mono text-[11px] opacity-65">
+                                    {totalApiModels}
+                                </span>
+                            </button>
+
+                            {/* 缩进中转站列表：1px 左侧细引导线 + 小圆点 + 名称 + 单站模型数 */}
+                            {apiExpanded && (
+                                <div
+                                    className="mt-1 ml-3 space-y-0.5 border-l pl-2"
+                                    style={{ borderColor: theme.node.stroke }}
                                 >
-                                    + 配置中转站
-                                </button>
-                            )}
-
-                            {/* Horizontal Divider + Lower Section: Fixed Web Sites */}
-                            {capabilityWebSites.length > 0 && (
-                                <>
-                                    <div className="my-2 border-t" style={{ borderColor: theme.node.stroke }} />
-                                    <div className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide opacity-45">
-                                        网页端账号
-                                    </div>
-                                    <div className="space-y-0.5">
-                                        {capabilityWebSites.map((site) => {
-                                            const loggedIn = isWebSiteLoggedIn(site.id, webSitesState);
-                                            const acc = getActiveAccount(webSitesState[site.id]);
-                                            const needsVerify = acc?.status === "needs-verify";
-                                            const modelCount = getWebModelsBySite(site.id, capability).length;
+                                    {apiChannels.length > 0 ? (
+                                        apiChannels.map((channel) => {
                                             const isActive =
-                                                loggedIn &&
-                                                activeSource?.kind === "web" &&
-                                                activeSource.siteId === site.id;
-
+                                                activeSource.kind === "channel" &&
+                                                activeSource.channelId === channel.id;
                                             return (
                                                 <button
-                                                    key={site.id}
+                                                    key={channel.id}
                                                     type="button"
-                                                    data-source-web={site.id}
-                                                    data-logged-in={loggedIn}
+                                                    data-source-api={channel.id}
                                                     onClick={() => {
-                                                        if (loggedIn) {
-                                                            setSelectedSource({ kind: "web", siteId: site.id });
-                                                            setQuery("");
-                                                        } else {
-                                                            setOpen(false);
-                                                            openBrowser(site.id);
-                                                        }
+                                                        setSelectedSource({ kind: "channel", channelId: channel.id });
+                                                        setQuery("");
                                                     }}
-                                                    title={
-                                                        loggedIn
-                                                            ? `${site.name}（已登录，${modelCount} 个模型）`
-                                                            : `${site.name}（未登录，点击打开内置浏览器登录）`
-                                                    }
                                                     className={cn(
-                                                        "flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs transition",
-                                                        loggedIn
-                                                            ? isActive
-                                                                ? "bg-black/[0.08] font-semibold dark:bg-white/[0.12]"
-                                                                : "opacity-90 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]"
-                                                            : "opacity-45 hover:bg-black/[0.04] hover:opacity-80 dark:hover:bg-white/[0.06]",
+                                                        "flex w-full items-center justify-between gap-1.5 rounded-lg px-2 py-1.5 text-left text-xs transition outline-none focus:outline-none focus-visible:outline-none",
+                                                        isActive
+                                                            ? "font-semibold"
+                                                            : "opacity-80 hover:bg-black/[0.04] hover:opacity-100 dark:hover:bg-white/[0.06]",
                                                     )}
+                                                    style={
+                                                        isActive
+                                                            ? { background: theme.accent.soft, color: theme.accent.base }
+                                                            : undefined
+                                                    }
+                                                    title={`${channel.name}（${channel.models.length} 个模型）`}
                                                 >
                                                     <span className="flex min-w-0 flex-1 items-center gap-1.5">
                                                         <span
-                                                            className={cn(
-                                                                "size-1.5 shrink-0 rounded-full",
-                                                                loggedIn
-                                                                    ? "bg-emerald-500"
-                                                                    : needsVerify
-                                                                      ? "bg-amber-500"
-                                                                      : "bg-stone-400/70",
-                                                            )}
+                                                            className="size-1.5 shrink-0 rounded-full"
+                                                            style={{
+                                                                background: isActive
+                                                                    ? theme.accent.base
+                                                                    : `hsl(${(channel.index * 137.508 + 228) % 360} 70% 56%)`,
+                                                            }}
                                                         />
-                                                        <span className="truncate">{site.shortName}</span>
+                                                        <span className="min-w-0 flex-1 truncate whitespace-nowrap">
+                                                            {channel.name}
+                                                        </span>
                                                     </span>
-                                                    {loggedIn ? (
-                                                        <span className="shrink-0 font-mono text-[11px] opacity-55">
-                                                            {modelCount}
-                                                        </span>
-                                                    ) : (
-                                                        <span className="shrink-0 text-[10px] opacity-75">
-                                                            {needsVerify ? "去验证" : "去登录"}
-                                                        </span>
-                                                    )}
+                                                    <span className="shrink-0 font-mono text-[11px] opacity-55">
+                                                        {channel.models.length}
+                                                    </span>
                                                 </button>
                                             );
-                                        })}
-                                    </div>
-                                </>
+                                        })
+                                    ) : (
+                                        <button
+                                            type="button"
+                                            onClick={() => {
+                                                setOpen(false);
+                                                openConfigDialog(false, "channels");
+                                            }}
+                                            className="w-full rounded-lg px-2 py-1.5 text-left text-[11px] opacity-60 transition outline-none hover:bg-black/5 hover:opacity-100 focus:outline-none dark:hover:bg-white/8"
+                                        >
+                                            + 配置中转站
+                                        </button>
+                                    )}
+                                </div>
                             )}
                         </div>
 
-                        {/* Footer Quick Actions */}
-                        {allowWeb && (
-                            <div
-                                className="flex shrink-0 items-center justify-between gap-1 border-t p-1.5"
-                                style={{ borderColor: theme.node.stroke }}
+                        {/* 左栏底部快捷入口：管理模型与接口 */}
+                        <div className="shrink-0 border-t p-1.5" style={{ borderColor: theme.node.stroke }}>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setOpen(false);
+                                    openConfigDialog(false, "channels");
+                                }}
+                                className="flex w-full items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-[11px] font-medium opacity-75 transition outline-none hover:bg-black/5 hover:opacity-100 focus:outline-none focus-visible:outline-none dark:hover:bg-white/10"
+                                title="跳转到模型与接口配置"
                             >
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setOpen(false);
-                                        openConfigDialog(false, "web-channels");
-                                    }}
-                                    className="flex min-w-0 flex-1 items-center justify-center gap-1 rounded-lg px-1.5 py-1 text-[11px] opacity-70 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
-                                    title="管理网页渠道"
-                                >
-                                    <Settings2 className="size-3 shrink-0" />
-                                    <span className="truncate">管理渠道</span>
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={() => {
-                                        setOpen(false);
-                                        openBrowser();
-                                    }}
-                                    className="grid size-6 shrink-0 place-items-center rounded-lg opacity-70 transition hover:bg-black/5 hover:opacity-100 dark:hover:bg-white/10"
-                                    title="打开画布内置浏览器"
-                                    aria-label="打开画布内置浏览器"
-                                >
-                                    <Globe className="size-3.5" />
-                                </button>
-                            </div>
-                        )}
+                                <Settings2 className="size-3.5 shrink-0" />
+                                <span className="truncate">管理模型与接口</span>
+                            </button>
+                        </div>
                     </div>
 
-                    {/* Right Pane: Search + Models of Selected Source */}
+                    {/* 右栏（flex: 1; min-width: 0）：顶部搜索框 + 严格单行模型列表 */}
                     <div className="flex min-w-0 flex-1 flex-col">
                         <div className="shrink-0 border-b p-2" style={{ borderColor: theme.node.stroke }}>
                             <div
@@ -638,14 +537,18 @@ export function ModelPicker({
                                     type="text"
                                     value={query}
                                     onChange={(event) => setQuery(event.target.value)}
-                                    placeholder={`搜索 ${activeSourceTitle}...`}
-                                    className="min-w-0 flex-1 bg-transparent text-xs outline-none"
+                                    placeholder={
+                                        activeApiChannel
+                                            ? `搜索 ${activeApiChannel.name} 模型...`
+                                            : "搜索模型或中转站..."
+                                    }
+                                    className="min-w-0 flex-1 bg-transparent text-xs outline-none focus:outline-none"
                                     style={{ color: theme.node.text }}
                                 />
                             </div>
                         </div>
 
-                        <div className="thin-scrollbar min-h-0 flex-1 space-y-1 overflow-y-auto overscroll-contain p-2">
+                        <div className="thin-scrollbar min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain p-1.5">
                             {rightItems.length > 0 ? (
                                 rightItems.map((item) => {
                                     const selected = item.id === current;
@@ -655,60 +558,55 @@ export function ModelPicker({
                                             type="button"
                                             data-model-id={item.id}
                                             data-selected={selected}
-                                            title={`${modelOptionLabel(config, item.id)} (${item.id})`}
+                                            title={`${item.channelName} · ${item.name}`}
                                             onClick={() => {
                                                 onChange(item.id);
                                                 setOpen(false);
                                             }}
                                             className={cn(
-                                                "flex w-full min-w-0 cursor-pointer items-center gap-2.5 rounded-xl px-2.5 py-2 text-left transition",
+                                                "flex w-full min-w-0 cursor-pointer items-center gap-2 whitespace-nowrap rounded-lg px-2.5 py-2 text-left transition outline-none focus:outline-none focus-visible:outline-none",
                                                 selected
-                                                    ? "bg-black/[0.08] dark:bg-white/[0.11]"
+                                                    ? "font-semibold"
                                                     : "hover:bg-black/[0.045] dark:hover:bg-white/[0.06]",
                                             )}
+                                            style={
+                                                selected
+                                                    ? { background: theme.accent.soft, color: theme.accent.base }
+                                                    : undefined
+                                            }
                                         >
-                                            {item.iconKind === "web" ? (
-                                                <img
-                                                    src={item.siteIcon}
-                                                    alt=""
-                                                    className={cn("size-5 shrink-0", item.invertInDark && "dark:invert")}
-                                                />
-                                            ) : (
-                                                <ChannelBadge
-                                                    name={item.channelName}
-                                                    index={item.channelIndex}
-                                                    compact
-                                                />
+                                            <ModelIcon model={item.id} />
+                                            <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-nowrap text-xs">
+                                                {item.name}
+                                            </span>
+                                            {isAllApiView && (
+                                                <span
+                                                    data-model-row-relay
+                                                    className="max-w-[96px] shrink-0 overflow-hidden text-ellipsis whitespace-nowrap rounded-md px-1.5 py-0.5 text-[10px] font-medium leading-none"
+                                                    style={{
+                                                        background: selected
+                                                            ? "rgba(14,169,119,0.16)"
+                                                            : theme.glass.inset,
+                                                        color: selected ? theme.accent.base : theme.node.muted,
+                                                    }}
+                                                    title={item.channelName}
+                                                >
+                                                    {item.channelName}
+                                                </span>
                                             )}
-                                            <div className="min-w-0 flex-1">
-                                                <div className="flex items-center gap-1.5">
-                                                    <span className="truncate text-xs font-semibold">{item.name}</span>
-                                                    {"badge" in item && item.badge && (
-                                                        <span
-                                                            data-upgrade-badge
-                                                            className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-600 dark:text-amber-300"
-                                                        >
-                                                            {item.badge}
-                                                        </span>
-                                                    )}
-                                                </div>
-                                                <div className="mt-0.5 truncate text-[11px] opacity-55">
-                                                    {item.subtitle}
-                                                </div>
-                                            </div>
-                                            {selected && <Check size={15} className="shrink-0 opacity-85" />}
+                                            {selected && <Check size={14} className="shrink-0" />}
                                         </button>
                                     );
                                 })
                             ) : (
                                 <div className="flex h-full flex-col items-center justify-center gap-2 px-4 text-center text-xs opacity-60">
-                                    {activeSource ? (
-                                        <span>没有匹配「{query}」的模型</span>
+                                    {query.trim() ? (
+                                        <span>没有匹配「{query.trim()}」的模型</span>
                                     ) : (
                                         <>
-                                            <span>暂无可用模型来源</span>
+                                            <span>暂无可用 API 模型</span>
                                             <span className="text-[11px] opacity-80">
-                                                请在左栏配置中转站，或点击下方任意网页端登录自己的账号
+                                                请点击左下角「管理模型与接口」配置中转站
                                             </span>
                                         </>
                                     )}
@@ -729,17 +627,6 @@ function emptyModelLabel(config: AiConfig, capability?: ModelCapability) {
 }
 
 function ModelIcon({ model }: { model: string }) {
-    if (isWebChannelModel(model)) {
-        const decoded = decodeWebChannelModel(model);
-        const site = decoded ? getWebSiteMeta(decoded.siteId) : undefined;
-        if (site) {
-            return <img src={site.icon} alt="" className={cn("size-4 shrink-0", site.invertInDark && "dark:invert")} />;
-        }
-        const meta = getWebModelMeta(model);
-        if (meta) {
-            return <Globe className="size-4 shrink-0 opacity-75" />;
-        }
-    }
     const icon = resolveModelIcon(modelOptionName(model));
     return icon ? <img src={icon} alt="" className="size-4 shrink-0 dark:invert" /> : <Cpu className="size-4 shrink-0 opacity-70" />;
 }
