@@ -16,6 +16,11 @@
   },
   "build": {
     "appId": "com.gi1346.infinitecanvasdxos",
+    "compression": "maximum",
+    "electronLanguages": [
+      "zh-CN",
+      "en-US"
+    ],
     "afterPack": "scripts/nsis-long-path.cjs",
     "directories": {
       "output": "release"
@@ -23,6 +28,8 @@
     "files": [
       "*.cjs",
       "web/**/*",
+      "!web/pose-gallery/**",
+      "!web/**/*.map",
       "assets/**/*",
       "package.json"
     ],
@@ -41,7 +48,25 @@
         "filter": [
           "**/*",
           "!**/.cache/**",
-          "!**/*.log"
+          "!**/*.log",
+          "!**/*.map",
+          "!**/*.d.ts",
+          "!**/*.d.cts",
+          "!**/*.d.mts",
+          "!**/*.pdb",
+          "!**/test/**",
+          "!**/tests/**",
+          "!**/__tests__/**",
+          "!**/docs/**",
+          "!**/example/**",
+          "!**/examples/**",
+          "!**/README*",
+          "!**/CHANGELOG*",
+          "!**/HISTORY*",
+          "!**/prebuilds/win32-arm64/**",
+          "!**/prebuilds/darwin-*/**",
+          "!**/prebuilds/linux-*/**",
+          "!**/node_modules/@img/sharp-wasm32/**"
         ]
       }
     ],
